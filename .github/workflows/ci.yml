@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint and types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.1"
+      - name: Install Adam and its dependencies
+        run: uv sync --locked
+      - name: Lint
+        run: uvx ruff@0.17.6 check
+      - name: Types
+        run: uvx basedpyright@1.40.2 --pythonpath .venv/bin/python
+
+  cell:
+    name: Images, and the suite on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build both images
+        run: deploy/cell/cell.sh build
+      - name: Run the suite inside the daemon's image
+        run: tests/in-image.sh

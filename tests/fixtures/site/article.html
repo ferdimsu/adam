@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Article</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #999; padding: 2px 8px; text-align: left; }
+</style>
+</head>
+<body>
+<article id="article">
+<h1 id="headline">Keeping a tidy desk</h1>
+<p id="lead">A tidy desk is <em>mostly</em> a matter of habit. The <a id="source-link" href="index.html">fixture index</a> lists the other pages, and this sentence has <strong>strong words</strong> in it.</p>
+
+<style>
+/* style-marker-must-not-be-read */
+#article .unused { color: #123456; }
+</style>
+<script>
+window.__articleScript = 'script-marker-must-not-be-read';
+</script>
+<p id="hidden-attribute" hidden>hidden-attribute-marker-must-not-be-read</p>
+<p id="hidden-style" style="display: none">hidden-style-marker-must-not-be-read</p>
+
+<h2 id="steps-heading">Three steps</h2>
+<p id="steps-intro">Do these in order at the end of each day.</p>
+<ol id="steps">
+<li>Clear the surface</li>
+<li>Sort the papers</li>
+<li>Wipe the desk</li>
+</ol>
+
+<h2 id="points-heading">Things to keep</h2>
+<ul id="points">
+<li>A notebook</li>
+<li>One pen</li>
+<li>A lamp</li>
+</ul>
+
+<h2 id="facts-heading">Time needed</h2>
+<table id="facts">
+<thead>
+<tr><th>Task</th><th>Minutes</th></tr>
+</thead>
+<tbody>
+<tr><td>Clearing</td><td>5</td></tr>
+<tr><td>Sorting</td><td>10</td></tr>
+<tr><td>Wiping</td><td>2</td></tr>
+</tbody>
+</table>
+<p id="closing">That is the whole routine.</p>
+</article>
+</body>
+</html>

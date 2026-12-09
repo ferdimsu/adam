@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Form</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+label { display: block; margin: 10px 0 2px; }
+input[type=text], input[type=password], textarea, select { font: inherit; padding: 6px; width: 320px; }
+fieldset label { display: inline-block; margin-right: 16px; }
+button { font: inherit; padding: 8px 16px; margin-top: 12px; }
+table { border-collapse: collapse; margin-top: 8px; }
+th, td { border: 1px solid #999; padding: 2px 8px; text-align: left; }
+</style>
+</head>
+<body>
+<h1 id="title">Form</h1>
+
+<form id="form" method="post" action="/echo">
+<label for="name">Name</label>
+<input id="name" name="name" type="text" autocomplete="off">
+
+<label for="city">City</label>
+<input id="city" name="city" type="text" value="Lisbon" autocomplete="off">
+
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="off">
+
+<label for="message">Message</label>
+<textarea id="message" name="message" rows="3"></textarea>
+
+<label for="country">Country</label>
+<select id="country" name="country">
+<option value="">Choose a country</option>
+<option value="de">Germany</option>
+<option value="fr">France</option>
+<option value="jp">Japan</option>
+</select>
+
+<label for="subscribe"><input id="subscribe" name="subscribe" type="checkbox" value="yes"> Subscribe to the newsletter</label>
+
+<fieldset id="plan">
+<legend>Plan</legend>
+<label for="plan-free"><input id="plan-free" name="plan" type="radio" value="free" checked> Free</label>
+<label for="plan-pro"><input id="plan-pro" name="plan" type="radio" value="pro"> Pro</label>
+<label for="plan-team"><input id="plan-team" name="plan" type="radio" value="team"> Team</label>
+</fieldset>
+
+<button id="submit" type="submit">Send</button>
+</form>
+
+<h2 id="live-heading">Current values</h2>
+<table id="live">
+<tbody>
+<tr><th>name</th><td id="live-name"></td></tr>
+<tr><th>city</th><td id="live-city">Lisbon</td></tr>
+<tr><th>password length</th><td id="live-password-length">0</td></tr>
+<tr><th>message</th><td id="live-message"></td></tr>
+<tr><th>country</th><td id="live-country"></td></tr>
+<tr><th>subscribe</th><td id="live-subscribe">no</td></tr>
+<tr><th>plan</th><td id="live-plan">free</td></tr>
+<tr><th>country events</th><td id="country-events"></td></tr>
+</tbody>
+</table>
+
+<h2 id="search-heading">Search</h2>
+<form id="search" method="get" action="/echo">
+<label for="query">Query</label>
+<input id="query" name="q" type="text" autocomplete="off">
+<button id="search-submit" type="submit">Search</button>
+</form>
+
+<script>
+(() => {
+  const form = document.getElementById('form');
+  const show = (id, value) => { document.getElementById(id).textContent = value; };
+  const update = () => {
+    show('live-name', form.elements.name.value);
+    show('live-city', form.elements.city.value);
+    show('live-password-length', String(form.elements.password.value.length));
+    show('live-message', form.elements.message.value);
+    show('live-country', form.elements.country.value);
+    show('live-subscribe', form.elements.subscribe.checked ? 'yes' : 'no');
+    show('live-plan', form.elements.plan.value);
+  };
+  form.addEventListener('input', update);
+  form.addEventListener('change', update);
+
+  // The order of events the select received, so a test can tell that both
+  // `input` and `change` were dispatched: "input change" after one choice.
+  const seen = [];
+  for (const type of ['input', 'change']) {
+    form.elements.country.addEventListener(type, () => {
+      seen.push(type);
+      show('country-events', seen.join(' '));
+    });
+  }
+})();
+</script>
+</body>
+</html>

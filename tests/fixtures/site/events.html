@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Events</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+p { margin: 6px 0; }
+#layout { display: flex; gap: 24px; align-items: flex-start; }
+#target { display: block; width: 480px; height: 200px; font: inherit; font-size: 20px; }
+#field { font: inherit; padding: 6px; width: 320px; }
+#reset { font: inherit; padding: 4px 12px; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #999; padding: 1px 8px; text-align: left; }
+td { min-width: 48px; }
+#log { height: 96px; overflow: auto; border: 1px solid #999; margin: 8px 0 0; font-size: 11px; }
+</style>
+</head>
+<body>
+<h1 id="title">Events</h1>
+<div id="layout">
+<div id="stage">
+<button id="target" type="button">Target</button>
+<p>Target clicks: <span id="target-clicks">0</span></p>
+<p><label for="field">Field</label> <input id="field" type="text" autocomplete="off"></p>
+<p>Field value: <span id="field-value"></span></p>
+<button id="reset" type="button">Reset</button>
+</div>
+<table id="counts">
+<tbody>
+<tr><th>mousemove</th><td id="count-mousemove">0</td></tr>
+<tr><th>mousedown</th><td id="count-mousedown">0</td></tr>
+<tr><th>mouseup</th><td id="count-mouseup">0</td></tr>
+<tr><th>click</th><td id="count-click">0</td></tr>
+<tr><th>dblclick</th><td id="count-dblclick">0</td></tr>
+<tr><th>contextmenu</th><td id="count-contextmenu">0</td></tr>
+<tr><th>wheel</th><td id="count-wheel">0</td></tr>
+<tr><th>keydown</th><td id="count-keydown">0</td></tr>
+<tr><th>keyup</th><td id="count-keyup">0</td></tr>
+<tr><th>input</th><td id="count-input">0</td></tr>
+<tr><th>total</th><td id="count-total">0</td></tr>
+<tr><th>untrusted</th><td id="count-untrusted">0</td></tr>
+<tr><th>last</th><td id="last-event"></td></tr>
+</tbody>
+</table>
+</div>
+<pre id="log"></pre>
+
+<script>
+(() => {
+  const TYPES = [
+    'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu',
+    'wheel', 'keydown', 'keyup', 'input',
+  ];
+  const events = [];
+  const counts = {};
+  window.__events = events;
+  window.__eventCounts = counts;
+
+  const log = document.getElementById('log');
+  const show = (id, value) => { document.getElementById(id).textContent = String(value); };
+  const nameOf = (node) =>
+    node instanceof Element ? (node.id ? '#' + node.id : node.localName) : 'document';
+  const modifiers = (event) => ({
+    altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
+  });
+
+  const describe = (event) => {
+    const entry = {
+      type: event.type,
+      isTrusted: event.isTrusted,
+      timeStamp: event.timeStamp,
+      target: nameOf(event.target),
+    };
+    // Wheel, click and contextmenu events are mouse events too.
+    if (event instanceof MouseEvent) {
+      Object.assign(entry, {
+        clientX: event.clientX, clientY: event.clientY,
+        screenX: event.screenX, screenY: event.screenY,
+        button: event.button, buttons: event.buttons, detail: event.detail,
+      }, modifiers(event));
+    }
+    if (event instanceof WheelEvent) {
+      Object.assign(entry, { deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode });
+    }
+    if (event instanceof KeyboardEvent) {
+      Object.assign(entry, {
+        key: event.key, code: event.code, keyCode: event.keyCode, repeat: event.repeat,
+      }, modifiers(event));
+    }
+    if (event.type === 'input') {
+      Object.assign(entry, {
+        inputType: event.inputType ?? null,
+        data: event.data ?? null,
+        value: event.target.value ?? null,
+      });
+    }
+    return entry;
+  };
+
+  const showCounts = () => {
+    let total = 0;
+    for (const type of TYPES) {
+      show('count-' + type, counts[type]);
+      total += counts[type];
+    }
+    show('count-total', total);
+    show('count-untrusted', counts.untrusted);
+    show('last-event', events.length ? events[events.length - 1].type : '');
+  };
+
+  const record = (event) => {
+    const entry = describe(event);
+    events.push(entry);
+    counts[event.type] += 1;
+    if (!event.isTrusted) counts.untrusted += 1;
+    // One JSON object per line: a script in another JavaScript world cannot
+    // see window.__events, but it can read this element's text.
+    log.append(JSON.stringify(entry) + '\n');
+    log.scrollTop = log.scrollHeight;
+    showCounts();
+  };
+
+  let targetClicks = 0;
+  const reset = () => {
+    targetClicks = 0;
+    events.length = 0;
+    for (const type of TYPES) counts[type] = 0;
+    counts.untrusted = 0;
+    log.textContent = '';
+    showCounts();
+    show('target-clicks', 0);
+    document.getElementById('field').value = '';
+    show('field-value', '');
+  };
+  window.__resetEvents = reset;
+  reset();
+
+  for (const type of TYPES) {
+    window.addEventListener(type, record, { capture: true, passive: true });
+  }
+  // A right click must not leave the browser's own menu open over the page.
+  window.addEventListener('contextmenu', (event) => event.preventDefault());
+
+  document.getElementById('target').addEventListener('click', () => {
+    targetClicks += 1;
+    show('target-clicks', targetClicks);
+  });
+  document.getElementById('field').addEventListener('input', (event) => {
+    show('field-value', event.target.value);
+  });
+  document.getElementById('reset').addEventListener('click', reset);
+})();
+</script>
+</body>
+</html>

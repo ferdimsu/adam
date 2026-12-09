@@ -1,0 +1,4 @@
+# In a container this must stay true: the loop reaches its model and its tools over
+# the network, so its shell cannot be kept off it, and `adam run --contained`
+# refuses false.
+network = true

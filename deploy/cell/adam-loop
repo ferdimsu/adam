@@ -1,0 +1,43 @@
+#!/bin/bash
+# Starts the agent loop for the agent home $ADAM_HOME, the loop $ADAM_LOOP and
+# these arguments (they go to the loop's own program). When the loop ends it
+# says so and leaves a shell in its place, so that the tmux session, and with
+# it the container, stays up for someone to attach and look.
+
+set -u
+
+: "${ADAM_HOME:?adam-loop: ADAM_HOME is not set: the agent home this loop works in}"
+: "${ADAM_LOOP:=claude}"
+
+# The daemon starts beside this container, and a loop reaches its tools only
+# if they answer when it starts: wait for them a while (it is quicker to start
+# again than to find out later that the agent had no browser).
+wait_seconds=180
+read -r host port < <(/opt/adam/venv/bin/python -c '
+import sys
+from pathlib import Path
+from adam.config import load_daemon_config
+daemon = load_daemon_config(Path(sys.argv[1]))
+print(daemon.host, daemon.port)' "$ADAM_HOME" 2>/dev/null) || true
+if [ -n "${host:-}" ] && ! (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+  echo "adam-loop: waiting up to $wait_seconds seconds for the daemon at $host:$port ..."
+  for _ in $(seq "$wait_seconds"); do
+    sleep 1
+    (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null && break
+  done
+fi
+
+adam run --contained --home "$ADAM_HOME" --loop "$ADAM_LOOP" "$@"
+status=$?
+
+echo
+echo "adam-loop: the loop ($ADAM_LOOP) ended with exit status $status."
+# With the same arguments, such as --stream, or the loop starts otherwise.
+echo "Start it again with: adam-loop${*:+ $(printf '%q ' "$@")}"
+
+# Started from the shell this left: back to that shell.
+[ -z "${ADAM_LOOP_SHELL:-}" ] || exit "$status"
+echo "Leave this session without stopping it with Ctrl+B, then D. Leaving this"
+echo "shell with exit ends the session, and the container starts the loop again."
+cd "$ADAM_HOME/workspace" 2>/dev/null || true
+ADAM_LOOP_SHELL=1 exec bash

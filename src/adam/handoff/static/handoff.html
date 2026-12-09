@@ -1,0 +1,957 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Adam: [[HEADING]]</title>
+<link rel="icon" href="data:,">
+<style nonce="[[NONCE]]">
+:root {
+  color-scheme: light dark;
+  --ground: #f3f3ef; --card: #ffffff; --ink: #1b1b19; --quiet: #63635c; --line: #d6d6ce;
+  --accent: #1d57c4; --on-accent: #ffffff; --good: #1b7a3d; --warn: #8f5b00; --bad: #a62b2b;
+  --veil: rgba(243, 243, 239, 0.88);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #151514; --card: #21211f; --ink: #ecece6; --quiet: #a5a59c; --line: #3b3b37;
+    --accent: #7aa7ff; --on-accent: #0a1630; --good: #63c486; --warn: #e0ac4a; --bad: #f08a8a;
+    --veil: rgba(21, 21, 20, 0.88);
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.page {
+  max-width: 1120px; margin: 0 auto;
+  padding: 12px max(12px, env(safe-area-inset-right)) 40px max(12px, env(safe-area-inset-left));
+}
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 2px 10px; }
+h1 { margin: 0; font-size: 18px; line-height: 1.25; }
+h2 { margin: 0 0 6px; font-size: 18px; }
+p { margin: 0; }
+.state {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card);
+  font-size: 13px; font-weight: 600; color: var(--warn); white-space: nowrap;
+}
+.state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.state[data-state="live"] { color: var(--good); }
+.state[data-state="busy"], .state[data-state="reconnecting"] { color: var(--bad); }
+.state[data-state="finished"] { color: var(--quiet); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+#instructions-text { font-size: 17px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quiet { color: var(--quiet); font-size: 13px; }
+#expiry { margin-top: 8px; }
+#location { display: flex; flex-direction: column; gap: 0; margin-bottom: 8px; min-height: 38px; }
+#page-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#address { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#page-url {
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--quiet);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+#popup-badge {
+  flex: none; padding: 0 7px; border: 1px solid var(--accent); border-radius: 999px;
+  color: var(--accent); font-size: 12px; font-weight: 600; line-height: 1.5; white-space: nowrap;
+}
+#stage {
+  position: relative; overflow: auto; min-height: 150px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--ground); overscroll-behavior: contain;
+}
+#stage.focused { outline: 3px solid var(--accent); outline-offset: 1px; }
+#stage.dragging { outline: 3px dashed var(--warn); outline-offset: 1px; }
+#view { display: block; margin: 0 auto; touch-action: none; user-select: none; -webkit-user-select: none; cursor: default; }
+#veil {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  padding: 16px; text-align: center; background: var(--veil); font-weight: 600;
+}
+#tools { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0 0; }
+#zoom { display: flex; gap: 6px; flex: none; }
+button, input, textarea { font: inherit; color: inherit; }
+button {
+  min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--card); cursor: pointer; touch-action: manipulation;
+}
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.small { min-width: 44px; padding: 8px 10px; }
+input[type="text"], input[type="password"], textarea {
+  width: 100%; min-height: 44px; padding: 9px 10px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--ground);
+}
+textarea { display: block; min-height: 76px; resize: vertical; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 1px; }
+.prompt { margin-top: 10px; padding: 12px; border: 2px solid var(--accent); border-radius: 10px; }
+.prompt p { margin-bottom: 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.prompt .quiet { white-space: normal; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#notice { margin-top: 8px; color: var(--good); font-weight: 600; }
+#typing { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+#typing > summary { font-weight: 600; cursor: pointer; min-height: 32px; }
+#typing[open] > summary { margin-bottom: 6px; }
+#type-form { display: flex; gap: 8px; }
+#type-form input { flex: 1; min-width: 0; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0; }
+.checks label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.checks input { width: 18px; height: 18px; }
+#keys { display: flex; flex-wrap: wrap; gap: 6px; }
+#select-options { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; margin-bottom: 10px; }
+#select-options button { text-align: left; }
+#select-options button[aria-current="true"] { border-color: var(--accent); font-weight: 600; }
+#select-options .group { font-size: 13px; color: var(--quiet); margin: 6px 0 0; }
+#finish label { display: block; font-weight: 600; margin-bottom: 6px; }
+#finish .row { margin-top: 10px; }
+#finish button { flex: 1 1 160px; }
+.error { color: var(--bad); font-weight: 600; margin-top: 8px; }
+#capture {
+  position: fixed; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; margin: 0;
+  opacity: 0; resize: none; font-size: 16px; min-height: 0; pointer-events: none;
+}
+</style>
+</head>
+<body data-live="[[LIVE]]" data-note-required="[[NOTE_REQUIRED]]" data-upload-limit="[[UPLOAD_LIMIT]]" data-expires-in="[[EXPIRES_IN]]" data-watched="[[WATCHED]]">
+<div class="page">
+<header>
+<h1>Adam: [[HEADING]]</h1>
+<span id="state" class="state" data-state="connecting" role="status">Connecting</span>
+</header>
+
+<main id="open">
+<section class="card" id="instructions">
+<p id="instructions-text">[[INSTRUCTIONS]]</p>
+<p class="quiet" id="expiry"></p>
+<p class="quiet" id="watched" hidden>Others may see this page: the operator has a view-only
+watch on this browser, and whoever has its link sees what you see here, including what you
+type into a field that shows it.</p>
+</section>
+
+<section class="card" id="live" hidden>
+<div id="location">
+<span id="page-title">&nbsp;</span>
+<div id="address">
+<span id="popup-badge" title="The page opened this in a new window. Close it, or finish there, to get back." hidden>Popup</span>
+<span id="page-url">&nbsp;</span>
+</div>
+</div>
+<div id="stage">
+<canvas id="view" width="1280" height="720" aria-label="The live browser page. Click or tap it to operate the page."></canvas>
+<div id="veil">Connecting…</div>
+</div>
+<div id="tools">
+<p class="quiet" id="hint">Click the page to use it. Your keyboard works while it has the blue frame.</p>
+<div id="zoom">
+<button type="button" class="small" id="zoom-out" aria-label="Zoom out">−</button>
+<button type="button" class="small" id="zoom-in" aria-label="Zoom in">+</button>
+</div>
+</div>
+<p id="notice" role="status" hidden></p>
+
+<div class="prompt" id="file-prompt" hidden>
+<p>The page is asking for a file. Choose one from this device, up to [[UPLOAD_LIMIT_MB]] MB.</p>
+<div class="row">
+<input type="file" id="file-input" aria-label="File to send to the page">
+<button type="button" id="file-cancel">Cancel</button>
+</div>
+<p class="quiet">The file stays on this server only until the page has sent it, and is then deleted.</p>
+<p class="quiet" id="file-status" role="status"></p>
+</div>
+
+<div class="prompt" id="dialog-prompt" hidden>
+<p id="dialog-message"></p>
+<input type="text" id="dialog-text" aria-label="Your answer" hidden>
+<div class="row">
+<button type="button" class="primary" id="dialog-ok">OK</button>
+<button type="button" id="dialog-cancel">Cancel</button>
+</div>
+</div>
+
+<div class="prompt" id="select-prompt" hidden>
+<p>Choose one:</p>
+<div id="select-options"></div>
+<button type="button" id="select-cancel">Cancel</button>
+</div>
+
+<details id="typing">
+<summary>Type or paste with a text box</summary>
+<form id="type-form">
+<input type="text" id="type-text" aria-label="Text to type into the page" maxlength="20000" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Text for the field you selected">
+<button type="submit" class="primary">Send</button>
+</form>
+<div class="checks">
+<label><input type="checkbox" id="type-enter"> Press Enter after</label>
+<label><input type="checkbox" id="type-hide"> Hide what I type</label>
+</div>
+<div id="keys" role="group" aria-label="Keys to press in the page">
+<button type="button" class="small" data-key="Enter">Enter</button>
+<button type="button" class="small" data-key="Tab">Tab</button>
+<button type="button" class="small" data-key="Backspace" aria-label="Backspace">⌫</button>
+<button type="button" class="small" data-key="Escape">Esc</button>
+<button type="button" class="small" data-key="ArrowLeft" aria-label="Left">←</button>
+<button type="button" class="small" data-key="ArrowUp" aria-label="Up">↑</button>
+<button type="button" class="small" data-key="ArrowDown" aria-label="Down">↓</button>
+<button type="button" class="small" data-key="ArrowRight" aria-label="Right">→</button>
+</div>
+</details>
+</section>
+
+<section class="card" id="finish">
+<label for="note">[[NOTE_LABEL]]</label>
+<textarea id="note" maxlength="[[NOTE_LIMIT]]"></textarea>
+<div class="row">
+<button type="button" class="primary" id="done">[[DONE]]</button>
+<button type="button" id="failed">[[FAILED]]</button>
+</div>
+<p class="error" id="finish-error" role="alert" hidden></p>
+</section>
+</main>
+
+<section class="card" id="closed" hidden>
+<h2 id="closed-title"></h2>
+<p id="closed-text"></p>
+</section>
+</div>
+<textarea id="capture" tabindex="-1" aria-label="Keyboard input for the live page" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+
+<script nonce="[[NONCE]]">
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const data = document.body.dataset;
+  const LIVE = data.live === '1';
+  const NOTE_REQUIRED = data.noteRequired === '1';
+  const UPLOAD_LIMIT = Number(data.uploadLimit);
+  const BASE = location.pathname.replace(/\/+$/, '');
+  const MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
+  const TEXT_LIMIT = 20000;
+  const HOLD_MS = 400;          // a finger resting this long starts a drag
+  const SLOP = 10;              // a finger moving less than this is still a tap
+  const MAX_ZOOM = 6;
+  const CLOSE_REPLACED = 4000, CLOSE_BUSY = 4409, CLOSE_ENDED = 4410;
+
+  const stateEl = $('state'), stage = $('stage'), view = $('view'), veilEl = $('veil');
+  const capture = $('capture'), noticeEl = $('notice');
+  const context = view.getContext('2d');
+
+  // ---- connection -------------------------------------------------------
+
+  // One id per tab: after a dropped connection the same tab gets its seat back.
+  const CLIENT = (() => {
+    const fresh = () => {
+      const bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    };
+    try {
+      let id = sessionStorage.getItem('adam-handoff-client');
+      if (!id) { id = fresh(); sessionStorage.setItem('adam-handoff-client', id); }
+      return id;
+    } catch (error) {
+      return fresh();
+    }
+  })();
+
+  let socket = null;
+  let over = false;
+  let attempts = 0;
+  let retryTimer = 0;
+  let heartbeatTimer = 0;
+  let expiresAt = Date.now() + Number(data.expiresIn) * 1000;
+
+  function setState(state, text) {
+    stateEl.dataset.state = state;
+    stateEl.textContent = text;
+  }
+
+  function veil(text) {
+    veilEl.textContent = text || '';
+    veilEl.hidden = !text;
+  }
+
+  function send(message) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
+    return true;
+  }
+
+  function connect() {
+    if (over) return;
+    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ws = new WebSocket(scheme + location.host + BASE + '/live?client=' + CLIENT);
+    ws.binaryType = 'arraybuffer';
+    socket = ws;
+    let header = null;
+    let opened = false;
+    ws.onopen = () => { opened = true; };
+    ws.onmessage = (event) => {
+      if (typeof event.data !== 'string') {
+        if (header) drawFrame(header, event.data);
+        header = null;
+        return;
+      }
+      let message = null;
+      try { message = JSON.parse(event.data); } catch (error) { return; }
+      if (message.t === 'frame') header = message; else handle(message);
+    };
+    ws.onclose = (event) => {
+      if (socket !== ws) return;
+      socket = null;
+      clearInterval(heartbeatTimer);
+      releaseKeys();
+      if (over) return;
+      if (event.code === CLOSE_ENDED) { close('ended'); return; }
+      if (event.code === CLOSE_REPLACED) {
+        over = true;
+        setState('busy', 'Open elsewhere');
+        veil('This request was opened in another window. Reload this page to continue here.');
+        return;
+      }
+      if (event.code === CLOSE_BUSY) {
+        setState('busy', 'Open elsewhere');
+        veil('This request is open in another window or on another device. '
+          + 'Close it there and this page will connect by itself.');
+        retry(3000);
+        return;
+      }
+      setState('reconnecting', 'Reconnecting');
+      veil('Connection lost. Reconnecting…');
+      if (!opened) checkStillOpen();
+      retry(Math.min(500 * Math.pow(2, attempts), 5000));
+      attempts += 1;
+    };
+  }
+
+  function retry(delay) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, delay);
+  }
+
+  // A link whose request has ended refuses the connection without saying why.
+  function checkStillOpen() {
+    fetch(BASE, { cache: 'no-store' }).then((response) => {
+      if (response.status === 410) close('ended');
+      if (response.status === 404) close('missing');
+    }, () => {});
+  }
+
+  function handle(message) {
+    switch (message.t) {
+      case 'hello':
+        attempts = 0;
+        expiresAt = Date.now() + message.expires_in * 1000;
+        showExpiry();
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => send({ t: 'hb' }), message.heartbeat * 1000);
+        if (LIVE) { setState('connecting', 'Loading page'); veil('Waiting for the page…'); }
+        else setState('live', 'Connected');
+        break;
+      case 'tab':
+        // Another tab is shown from here on: what the last one asked for is no longer on screen.
+        $('popup-badge').hidden = !message.popup;
+        $('file-prompt').hidden = $('dialog-prompt').hidden = $('select-prompt').hidden = true;
+        break;
+      case 'page':
+        $('page-title').textContent = message.title || 'Untitled page';
+        $('page-url').textContent = message.url;
+        break;
+      case 'visible':
+        if (!message.visible) veil('The browser tab is in the background, so it cannot be shown.');
+        else if (haveFrame) veil('');
+        break;
+      case 'trouble':
+        veil('The page cannot be shown right now. Trying again…');
+        break;
+      case 'file': showFilePrompt(message.multiple); break;
+      case 'file_done':
+        $('file-prompt').hidden = true;
+        notice('File attached. It is deleted from this server once the page has sent it.');
+        break;
+      case 'file_unsupported':
+        notice('The page opened a kind of file picker that cannot be used from here.');
+        break;
+      case 'dialog': showDialog(message); break;
+      case 'dialog_closed': $('dialog-prompt').hidden = true; break;
+      case 'select': showSelect(message); break;
+      case 'end': close(message.status); break;
+    }
+  }
+
+  function showExpiry() {
+    const minutes = Math.max(Math.ceil((expiresAt - Date.now()) / 60000), 0);
+    $('expiry').textContent = minutes > 1
+      ? 'This link works for about ' + minutes + ' more minutes.'
+      : 'This link stops working in about a minute.';
+  }
+
+  let noticeTimer = 0;
+  function notice(text) {
+    noticeEl.textContent = text;
+    noticeEl.hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { noticeEl.hidden = true; }, 12000);
+  }
+
+  // ---- the live view ----------------------------------------------------
+
+  let viewport = { w: 1280, h: 720 };   // size of the remote page in its own CSS pixels
+  let zoom = 1;
+  let haveFrame = false;
+
+  function drawFrame(header, buffer) {
+    const blob = new Blob([buffer], { type: 'image/jpeg' });
+    const acknowledge = () => send({ t: 'ack', seq: header.seq });
+    const show = (image, width, height) => {
+      if (view.width !== width || view.height !== height) {
+        view.width = width;
+        view.height = height;
+      }
+      context.drawImage(image, 0, 0);
+      const resized = viewport.w !== header.w || viewport.h !== header.h;
+      viewport = { w: header.w, h: header.h };
+      if (!haveFrame || resized) { haveFrame = true; layout(); }
+      if (!veilEl.hidden) veil('');
+      if (stateEl.dataset.state !== 'live') setState('live', 'Live');
+      acknowledge();
+    };
+    if (window.createImageBitmap) {
+      createImageBitmap(blob).then((bitmap) => {
+        show(bitmap, bitmap.width, bitmap.height);
+        if (bitmap.close) bitmap.close();
+      }, acknowledge);
+      return;
+    }
+    const image = new Image();
+    const url = URL.createObjectURL(blob);
+    image.onload = () => { show(image, image.naturalWidth, image.naturalHeight); URL.revokeObjectURL(url); };
+    image.onerror = () => { URL.revokeObjectURL(url); acknowledge(); };
+    image.src = url;
+  }
+
+  // The picture is sized in CSS pixels to fit the stage; pointer positions are
+  // mapped through its box on screen, so any size, zoom or pixel density works.
+  function layout() {
+    const tallest = Math.max(window.innerHeight * 0.72, 220);
+    const fit = Math.min(stage.clientWidth / viewport.w, tallest / viewport.h);
+    const width = Math.max(Math.floor(viewport.w * fit * zoom), 1);
+    view.style.width = width + 'px';
+    view.style.height = Math.round(width * viewport.h / viewport.w) + 'px';
+    stage.style.maxHeight = Math.ceil(tallest) + 2 + 'px';
+  }
+
+  // Which part of the picture, as fractions of its width and height, is at a point on screen.
+  function partAt(clientX, clientY) {
+    const box = view.getBoundingClientRect();
+    return { fx: (clientX - box.left) / box.width, fy: (clientY - box.top) / box.height };
+  }
+
+  // Zoom so that the given part of the picture ends up at the given point on screen.
+  function zoomAbout(level, part, clientX, clientY) {
+    zoom = Math.min(Math.max(level, 1), MAX_ZOOM);
+    layout();
+    const box = view.getBoundingClientRect();
+    stage.scrollLeft += box.left + part.fx * box.width - clientX;
+    stage.scrollTop += box.top + part.fy * box.height - clientY;
+    // The frame grows before it scrolls; what it could not take up, the page scrolls.
+    const moved = view.getBoundingClientRect();
+    const off = moved.top + part.fy * moved.height - clientY;
+    if (Math.abs(off) > 1) window.scrollBy(0, off);
+  }
+
+  function zoomTo(level, clientX, clientY) {
+    zoomAbout(level, partAt(clientX, clientY), clientX, clientY);
+  }
+
+  function zoomBy(factor) {
+    const box = stage.getBoundingClientRect();
+    zoomTo(zoom * factor, box.left + box.width / 2, box.top + box.height / 2);
+  }
+
+  function pagePoint(clientX, clientY) {
+    const box = view.getBoundingClientRect();
+    const along = (value, start, size, extent) =>
+      Math.min(Math.max((value - start) / size, 0), 1) * (extent - 1);
+    return {
+      x: along(clientX, box.left, box.width, viewport.w),
+      y: along(clientY, box.top, box.height, viewport.h),
+    };
+  }
+
+  function modifiers(event) {
+    return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0)
+      | (event.shiftKey ? 8 : 0);
+  }
+
+  function mouse(action, point, button, count, mods) {
+    send({ t: 'mouse', a: action, x: point.x, y: point.y, button: button, count: count, mods: mods });
+  }
+
+  // ---- mouse and pen ----------------------------------------------------
+
+  const BUTTONS = ['left', 'middle', 'right'];
+  let lastPress = null;      // for counting double and triple clicks
+  let pressed = null;        // the button held down by the mouse right now
+
+  function countPress(button, clientX, clientY) {
+    const now = performance.now();
+    const again = lastPress && lastPress.button === button && now - lastPress.time < 500
+      && Math.abs(clientX - lastPress.x) < 6 && Math.abs(clientY - lastPress.y) < 6;
+    const count = again ? Math.min(lastPress.count + 1, 3) : 1;
+    lastPress = { button: button, time: now, x: clientX, y: clientY, count: count };
+    return count;
+  }
+
+  function focusKeyboard() {
+    capture.focus({ preventScroll: true });
+  }
+
+  view.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'touch') { touchStart(event); return; }
+    event.preventDefault();
+    focusKeyboard();
+    if (pressed) return;
+    try { view.setPointerCapture(event.pointerId); } catch (error) { /* not capturable */ }
+    const button = BUTTONS[event.button] || 'left';
+    const count = countPress(button, event.clientX, event.clientY);
+    pressed = { button: button, count: count };
+    mouse('down', pagePoint(event.clientX, event.clientY), button, count, modifiers(event));
+  });
+
+  view.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'touch') { touchMove(event); return; }
+    send({
+      t: 'mouse', a: 'move', mods: modifiers(event),
+      x: pagePoint(event.clientX, event.clientY).x, y: pagePoint(event.clientX, event.clientY).y,
+    });
+  });
+
+  function pointerEnd(event) {
+    if (event.pointerType === 'touch') { touchEnd(event, event.type === 'pointercancel'); return; }
+    if (!pressed) return;
+    mouse('up', pagePoint(event.clientX, event.clientY), pressed.button, pressed.count, modifiers(event));
+    pressed = null;
+  }
+  view.addEventListener('pointerup', pointerEnd);
+  view.addEventListener('pointercancel', pointerEnd);
+
+  // Without this the browser would move focus away from the keyboard catcher.
+  view.addEventListener('mousedown', (event) => event.preventDefault());
+  view.addEventListener('contextmenu', (event) => event.preventDefault());
+
+  view.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    if (event.ctrlKey) {       // a pinch on a trackpad arrives as Ctrl + wheel
+      zoomTo(zoom * Math.exp(-event.deltaY / 100), event.clientX, event.clientY);
+      return;
+    }
+    const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? viewport.h : 1;
+    const point = pagePoint(event.clientX, event.clientY);
+    send({
+      t: 'wheel', x: point.x, y: point.y, mods: modifiers(event),
+      dx: event.deltaX * unit, dy: event.deltaY * unit,
+    });
+  }, { passive: false });
+
+  // ---- touch ------------------------------------------------------------
+  // Tap: click. Swipe: scroll the page. Hold, then move: drag. Two fingers: zoom and pan.
+
+  const fingers = new Map();
+  let gesture = null;
+
+  function spread() {
+    const [a, b] = Array.from(fingers.values());
+    return Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1);
+  }
+
+  function middle() {
+    const [a, b] = Array.from(fingers.values());
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+
+  function touchStart(event) {
+    event.preventDefault();
+    try { view.setPointerCapture(event.pointerId); } catch (error) { /* not capturable */ }
+    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (fingers.size === 1) {
+      const started = {
+        mode: 'pending', id: event.pointerId,
+        startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY,
+      };
+      started.timer = setTimeout(() => {
+        if (gesture !== started || started.mode !== 'pending') return;
+        started.mode = 'drag';
+        stage.classList.add('dragging');
+        if (navigator.vibrate) navigator.vibrate(15);
+        mouse('down', pagePoint(started.x, started.y), 'left', 1, 0);
+      }, HOLD_MS);
+      gesture = started;
+    } else if (fingers.size === 2) {
+      endSingle(true);
+      const center = middle();
+      gesture = { mode: 'pinch', distance: spread(), zoom: zoom, part: partAt(center.x, center.y) };
+    }
+  }
+
+  function touchMove(event) {
+    const finger = fingers.get(event.pointerId);
+    if (!finger || !gesture) return;
+    finger.x = event.clientX;
+    finger.y = event.clientY;
+    if (gesture.mode === 'pinch') {
+      if (fingers.size < 2) return;
+      // What was between the fingers at the start stays between them: zoom and pan in one.
+      const center = middle();
+      zoomAbout(gesture.zoom * spread() / gesture.distance, gesture.part, center.x, center.y);
+      return;
+    }
+    if (event.pointerId !== gesture.id) return;
+    if (gesture.mode === 'pending') {
+      if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) < SLOP) return;
+      clearTimeout(gesture.timer);
+      gesture.mode = 'scroll';
+    }
+    if (gesture.mode === 'scroll') {
+      // The page follows the finger: screen pixels become page pixels.
+      const scale = viewport.w / view.getBoundingClientRect().width;
+      const point = pagePoint(gesture.startX, gesture.startY);
+      send({
+        t: 'wheel', x: point.x, y: point.y, mods: 0,
+        dx: (gesture.x - event.clientX) * scale, dy: (gesture.y - event.clientY) * scale,
+      });
+    } else if (gesture.mode === 'drag') {
+      const point = pagePoint(event.clientX, event.clientY);
+      send({ t: 'mouse', a: 'move', x: point.x, y: point.y, mods: 0 });
+    }
+    gesture.x = event.clientX;
+    gesture.y = event.clientY;
+  }
+
+  function endSingle(cancelled) {
+    const ending = gesture;
+    if (!ending || ending.mode === 'pinch' || ending.mode === 'ignore') return;
+    clearTimeout(ending.timer);
+    const point = pagePoint(ending.x, ending.y);
+    if (ending.mode === 'drag') {
+      mouse('up', point, 'left', 1, 0);
+      stage.classList.remove('dragging');
+    } else if (ending.mode === 'pending' && !cancelled) {
+      const count = countPress('left', ending.x, ending.y);
+      send({ t: 'mouse', a: 'move', x: point.x, y: point.y, mods: 0 });
+      mouse('down', point, 'left', count, 0);
+      mouse('up', point, 'left', count, 0);
+    }
+    gesture = null;
+  }
+
+  function touchEnd(event, cancelled) {
+    if (!fingers.delete(event.pointerId) || !gesture) return;
+    if (gesture.mode === 'pinch' || gesture.mode === 'ignore') {
+      // The finger left over after a pinch is not a tap.
+      gesture = fingers.size ? { mode: 'ignore' } : null;
+      return;
+    }
+    if (event.pointerId === gesture.id) endSingle(cancelled);
+  }
+
+  // ---- keyboard ---------------------------------------------------------
+  // Keys are caught by an invisible text field: it also receives pasted text
+  // and what an input method composes, which key events alone do not carry.
+
+  const EDITING = { KeyA: 'selectAll', KeyC: 'copy', KeyX: 'cut', KeyZ: 'undo', KeyY: 'redo' };
+  const MODIFIER_KEYS = ['Meta', 'Control', 'Alt', 'Shift'];
+  const held = new Map();
+  let composing = false;
+
+  function keyMessage(action, event) {
+    const message = {
+      t: 'key', a: action, key: event.key, code: event.code, keyCode: event.keyCode,
+      location: event.location, repeat: event.repeat, mods: modifiers(event),
+    };
+    const shortcut = MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (shortcut && !event.altKey) {
+      let command = EDITING[event.code];
+      if (event.shiftKey) command = event.code === 'KeyZ' ? 'redo' : undefined;
+      if (command) message.cmd = command;
+    }
+    return message;
+  }
+
+  function releaseKeys(except) {
+    held.forEach((message, name) => {
+      if (name === except) return;
+      send(Object.assign({}, message, { a: 'up', repeat: false }));
+      held.delete(name);
+    });
+  }
+
+  function flushTyped() {
+    if (composing || !capture.value) return;
+    send({ t: 'text', text: capture.value.slice(0, TEXT_LIMIT) });
+    capture.value = '';
+  }
+
+  capture.addEventListener('keydown', (event) => {
+    const unknown = event.isComposing || event.keyCode === 229 || event.key === 'Dead'
+      || event.key === 'Process' || event.key === 'Unidentified';
+    if (unknown) return;                       // its text arrives through the field
+    const shortcut = MAC ? event.metaKey : event.ctrlKey;
+    if (shortcut && event.code === 'KeyV') return;   // the paste event carries the text
+    event.preventDefault();
+    const message = keyMessage('down', event);
+    held.set(event.code || event.key, message);
+    send(message);
+  });
+
+  capture.addEventListener('keyup', (event) => {
+    const name = event.code || event.key;
+    if (!held.has(name)) return;
+    event.preventDefault();
+    held.delete(name);
+    send(keyMessage('up', event));
+    // While Command is down, macOS reports no key-up for the other keys.
+    if (event.key === 'Meta') releaseKeys();
+  });
+
+  capture.addEventListener('paste', (event) => {
+    event.preventDefault();
+    const text = (event.clipboardData && event.clipboardData.getData('text')) || '';
+    if (text) send({ t: 'text', text: text.slice(0, TEXT_LIMIT) });
+  });
+  capture.addEventListener('compositionstart', () => { composing = true; });
+  capture.addEventListener('compositionend', () => { composing = false; setTimeout(flushTyped, 0); });
+  capture.addEventListener('input', flushTyped);
+  capture.addEventListener('focus', () => stage.classList.add('focused'));
+  capture.addEventListener('blur', () => { stage.classList.remove('focused'); releaseKeys(); });
+
+  // ---- typing without a keyboard ---------------------------------------
+
+  const KEYS = {
+    Enter: 13, Tab: 9, Backspace: 8, Escape: 27,
+    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+  };
+
+  function pressKey(name) {
+    const key = { t: 'key', key: name, code: name, keyCode: KEYS[name], location: 0, mods: 0 };
+    send(Object.assign({ a: 'down', repeat: false }, key));
+    send(Object.assign({ a: 'up' }, key));
+  }
+
+  $('type-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const field = $('type-text');
+    if (field.value && !send({ t: 'text', text: field.value })) return;
+    field.value = '';
+    if ($('type-enter').checked) pressKey('Enter');
+  });
+  $('type-hide').addEventListener('change', (event) => {
+    $('type-text').type = event.target.checked ? 'password' : 'text';
+  });
+  $('keys').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-key]');
+    if (button) pressKey(button.dataset.key);
+  });
+  $('zoom-in').addEventListener('click', () => zoomBy(1.5));
+  $('zoom-out').addEventListener('click', () => zoomBy(1 / 1.5));
+  window.addEventListener('resize', () => { if (LIVE) layout(); });
+
+  // ---- what the picture cannot show: files, dialogs, drop-down lists ----
+
+  function reveal(element) {
+    element.hidden = false;
+    if (element.scrollIntoView) element.scrollIntoView({ block: 'nearest' });
+  }
+
+  function megabytes(bytes) {
+    return Math.floor(bytes / (1024 * 1024));
+  }
+
+  function showFilePrompt(multiple) {
+    const input = $('file-input');
+    input.value = '';
+    input.multiple = Boolean(multiple);
+    input.disabled = false;
+    $('file-status').textContent = '';
+    reveal($('file-prompt'));
+  }
+
+  async function sendFiles(files) {
+    const status = $('file-status');
+    const tooLarge = files.find((file) => file.size > UPLOAD_LIMIT);
+    if (tooLarge) {
+      status.textContent = '“' + tooLarge.name + '” is larger than ' + megabytes(UPLOAD_LIMIT) + ' MB.';
+      return;
+    }
+    $('file-input').disabled = true;
+    try {
+      for (let index = 0; index < files.length; index += 1) {
+        status.textContent = 'Sending ' + files[index].name + '…';
+        const more = index < files.length - 1 ? '&more=1' : '';
+        const response = await fetch(
+          BASE + '/upload?name=' + encodeURIComponent(files[index].name) + more,
+          { method: 'POST', body: files[index], headers: { 'Content-Type': 'application/octet-stream' } },
+        );
+        if (!response.ok) {
+          const problem = await response.json().catch(() => null);
+          status.textContent = (problem && problem.error) || 'The file could not be sent.';
+          return;
+        }
+      }
+      status.textContent = 'Sent.';
+    } catch (error) {
+      status.textContent = 'The file could not be sent. Check your connection and try again.';
+    } finally {
+      $('file-input').disabled = false;
+    }
+  }
+
+  $('file-input').addEventListener('change', (event) => {
+    const files = Array.from(event.target.files || []);
+    if (files.length) sendFiles(files);
+  });
+  $('file-cancel').addEventListener('click', () => {
+    send({ t: 'file_cancel' });
+    $('file-prompt').hidden = true;
+  });
+
+  const DIALOG_TEXT = {
+    beforeunload: 'Leave this page? Changes you made may not be saved.',
+  };
+
+  function showDialog(message) {
+    $('dialog-message').textContent = message.message || DIALOG_TEXT[message.kind] || 'The page says:';
+    const field = $('dialog-text');
+    field.hidden = message.kind !== 'prompt';
+    field.value = message.default || '';
+    $('dialog-cancel').hidden = message.kind === 'alert';
+    $('dialog-ok').textContent = message.kind === 'beforeunload' ? 'Leave' : 'OK';
+    $('dialog-cancel').textContent = message.kind === 'beforeunload' ? 'Stay' : 'Cancel';
+    reveal($('dialog-prompt'));
+  }
+
+  function answerDialog(accept) {
+    send({ t: 'dialog', accept: accept, text: $('dialog-text').value });
+    $('dialog-prompt').hidden = true;
+  }
+  $('dialog-ok').addEventListener('click', () => answerDialog(true));
+  $('dialog-cancel').addEventListener('click', () => answerDialog(false));
+
+  function showSelect(message) {
+    const list = $('select-options');
+    list.textContent = '';
+    let group = '';
+    (message.options || []).forEach((option, index) => {
+      if (option.group !== group) {
+        group = option.group;
+        if (group) {
+          const title = document.createElement('p');
+          title.className = 'group';
+          title.textContent = group;
+          list.appendChild(title);
+        }
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = option.label || ' ';
+      button.disabled = Boolean(option.disabled);
+      if (index === message.selected) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => {
+        send({ t: 'select', index: index });
+        $('select-prompt').hidden = true;
+      });
+      list.appendChild(button);
+    });
+    reveal($('select-prompt'));
+  }
+  $('select-cancel').addEventListener('click', () => {
+    send({ t: 'select_cancel' });
+    $('select-prompt').hidden = true;
+  });
+
+  // ---- finishing --------------------------------------------------------
+
+  const ENDINGS = {
+    done: ['Thank you', 'Your answer has been passed on. You can close this page.'],
+    failed: ['Noted', 'It has been noted that this could not be done. You can close this page.'],
+    stopped: ['This request is closed', 'It ended before it was finished. You can close this page.'],
+    expired: ['This request has expired', 'It waited too long for someone to finish it.'],
+    cancelled: ['This request was withdrawn', 'It is no longer needed. You can close this page.'],
+    ended: ['This request has ended', 'There is nothing more to do here. You can close this page.'],
+    missing: ['Nothing here', 'This link does not lead to an open request.'],
+  };
+  let answered = false;
+
+  function close(status) {
+    if (over) return;
+    over = true;
+    clearTimeout(retryTimer);
+    clearInterval(heartbeatTimer);
+    if (socket) socket.close();
+    // "failed" from the server without an answer from here: the browser page went away.
+    const ending = ENDINGS[status === 'failed' && !answered ? 'stopped' : status] || ENDINGS.ended;
+    $('closed-title').textContent = ending[0];
+    $('closed-text').textContent = ending[1];
+    $('open').hidden = true;
+    $('closed').hidden = false;
+    setState('finished', 'Finished');
+  }
+
+  function finishError(text) {
+    $('finish-error').textContent = text;
+    $('finish-error').hidden = !text;
+  }
+
+  async function finish(outcome) {
+    const note = $('note').value.trim();
+    if (outcome === 'done' && NOTE_REQUIRED && !note) {
+      finishError('Please write your answer first.');
+      $('note').focus();
+      return;
+    }
+    finishError('');
+    $('done').disabled = $('failed').disabled = true;
+    answered = true;
+    try {
+      const response = await fetch(BASE + '/finish', {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outcome: outcome, note: note }),
+      });
+      if (response.ok) { close(outcome); return; }
+      if (response.status === 404 || response.status === 410) { close('ended'); return; }
+      const problem = await response.json().catch(() => null);
+      finishError((problem && problem.error) || 'That did not work. Please try again.');
+    } catch (error) {
+      finishError('No connection. Please try again.');
+    }
+    answered = false;
+    $('done').disabled = $('failed').disabled = false;
+  }
+  $('done').addEventListener('click', () => finish('done'));
+  $('failed').addEventListener('click', () => finish('failed'));
+
+  // ---- start ------------------------------------------------------------
+
+  $('watched').hidden = data.watched !== '1';
+  if (LIVE) {
+    $('live').hidden = false;
+    if (window.matchMedia && matchMedia('(pointer: coarse)').matches) {
+      // A touch screen has no keys of its own to reach the page with. With a
+      // keyboard the box stays folded away: typing and pasting go straight in.
+      $('typing').open = true;
+      $('hint').textContent = 'Tap to click. Swipe to scroll. Hold, then move, to drag. '
+        + 'Pinch to zoom. Type with the box below.';
+    }
+    layout();
+  }
+  showExpiry();
+  setInterval(showExpiry, 30000);
+  connect();
+})();
+</script>
+</body>
+</html>

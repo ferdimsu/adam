@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Dialogs</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+button { font: inherit; padding: 8px 16px; }
+table { border-collapse: collapse; margin: 12px 0; }
+th, td { border: 1px solid #999; padding: 2px 8px; text-align: left; }
+</style>
+</head>
+<body>
+<h1 id="title">Dialogs</h1>
+<p>
+<button id="alert-button" type="button">Alert</button>
+<button id="confirm-button" type="button">Confirm</button>
+<button id="prompt-button" type="button">Prompt</button>
+</p>
+<table id="results">
+<tbody>
+<tr><th>alert</th><td id="alert-result">not shown</td></tr>
+<tr><th>confirm</th><td id="confirm-result">not shown</td></tr>
+<tr><th>prompt</th><td id="prompt-result">not shown</td></tr>
+<tr><th>dialogs closed</th><td id="dialog-count">0</td></tr>
+</tbody>
+</table>
+
+<h2 id="leave-heading">Leaving the page</h2>
+<p>
+<button id="arm-beforeunload" type="button">Ask before leaving</button>
+<a id="leave" href="index.html">Leave for the index</a>
+</p>
+<p>Ask before leaving: <span id="beforeunload-state">off</span></p>
+
+<script>
+(() => {
+  const show = (id, value) => { document.getElementById(id).textContent = String(value); };
+  let closed = 0;
+  const finish = (id, outcome) => {
+    closed += 1;
+    show(id, outcome);
+    show('dialog-count', closed);
+  };
+
+  const dialogs = {
+    alert: () => {
+      alert('Fixture alert');
+      finish('alert-result', 'closed');
+    },
+    confirm: () => {
+      finish('confirm-result', confirm('Fixture confirm?') ? 'accepted' : 'dismissed');
+    },
+    prompt: () => {
+      const answer = prompt('Fixture prompt', 'default answer');
+      finish('prompt-result', answer === null ? 'dismissed' : 'answer: ' + answer);
+    },
+  };
+  for (const [name, open] of Object.entries(dialogs)) {
+    document.getElementById(name + '-button').addEventListener('click', open);
+  }
+
+  document.getElementById('arm-beforeunload').addEventListener('click', () => {
+    addEventListener('beforeunload', (event) => event.preventDefault());
+    show('beforeunload-state', 'armed');
+  });
+
+  // dialogs.html?auto=alert (or confirm, prompt) opens that dialog while the
+  // page is still loading, the case that most easily hangs a navigation.
+  const auto = new URLSearchParams(location.search).get('auto');
+  if (auto !== null && Object.hasOwn(dialogs, auto)) dialogs[auto]();
+})();
+</script>
+</body>
+</html>

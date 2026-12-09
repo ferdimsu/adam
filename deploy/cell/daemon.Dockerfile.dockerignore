@@ -1,0 +1,11 @@
+# The build needs Adam's package, the display's script and the check, nothing else.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!.python-version
+!src
+!deploy/cell/adam-display
+!deploy/cell/preflight.py
+**/__pycache__

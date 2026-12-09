@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Long</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+button { font: inherit; padding: 8px 16px; }
+section { height: 900px; border-top: 1px solid #999; }
+#section-8 { height: auto; }
+#position { position: fixed; top: 0; right: 0; padding: 4px 8px; background: #eee; }
+#scroll-box { height: 160px; width: 320px; overflow: auto; border: 1px solid #999; }
+#scroll-box-filler { height: 600px; }
+</style>
+</head>
+<body>
+<p id="position">scrollY: <span id="scroll-y">0</span></p>
+<h1 id="title">Long</h1>
+<p id="top">Top of the page. The target is in the last section, several screens down.</p>
+
+<section id="section-1"><h2>Section 1</h2><p>First screen.</p></section>
+<section id="section-2"><h2>Section 2</h2><p>Second screen.</p></section>
+<section id="section-3"><h2>Section 3</h2><p>Third screen.</p></section>
+<section id="section-4">
+<h2 id="middle">Section 4</h2>
+<p>A box that scrolls on its own, with a button at its end.</p>
+<div id="scroll-box">
+<div id="scroll-box-filler">Scroll this box.</div>
+<button id="box-button" type="button">Button in the box</button>
+</div>
+<p id="box-status">Box button not clicked</p>
+</section>
+<section id="section-5"><h2>Section 5</h2><p>Fifth screen.</p></section>
+<section id="section-6"><h2>Section 6</h2><p>Sixth screen.</p></section>
+<section id="section-7"><h2>Section 7</h2><p>Seventh screen.</p></section>
+<section id="section-8">
+<h2>Section 8</h2>
+<p id="target">Target near the bottom</p>
+<button id="bottom-button" type="button">Button near the bottom</button>
+<p id="bottom-status">Bottom button not clicked</p>
+</section>
+<p id="end">End of the page.</p>
+
+<script>
+(() => {
+  const show = (id, value) => { document.getElementById(id).textContent = value; };
+  addEventListener('scroll', () => show('scroll-y', String(Math.round(scrollY))), { passive: true });
+  document.getElementById('bottom-button').addEventListener('click', () => {
+    show('bottom-status', 'Bottom button clicked');
+  });
+  document.getElementById('box-button').addEventListener('click', () => {
+    show('box-status', 'Box button clicked');
+  });
+})();
+</script>
+</body>
+</html>

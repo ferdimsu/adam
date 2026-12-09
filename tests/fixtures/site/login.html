@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Log in</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+label { display: block; margin: 10px 0 2px; }
+input { font: inherit; padding: 6px; width: 320px; }
+button { font: inherit; padding: 8px 16px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1 id="title">Log in</h1>
+
+<form id="form" method="post" action="/account">
+<input type="hidden" name="action" value="login">
+<label for="email">Email</label>
+<input id="email" name="email" type="text" autocomplete="off">
+
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="off">
+
+<button id="submit" type="submit">Log in</button>
+</form>
+</body>
+</html>

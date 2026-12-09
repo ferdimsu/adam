@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Iframe</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+iframe { border: 1px solid #999; }
+</style>
+</head>
+<body>
+<h1 id="title">Iframe</h1>
+<p id="outer-text">This paragraph is in the outer page.</p>
+<iframe id="frame" name="inner" title="Inner page" src="iframe-inner.html" width="600" height="240"></iframe>
+<p>Message from the frame: <span id="frame-message">none</span></p>
+
+<script>
+(() => {
+  const frame = document.getElementById('frame');
+  addEventListener('message', (event) => {
+    if (event.source !== frame.contentWindow || event.origin !== location.origin) return;
+    document.getElementById('frame-message').textContent = String(event.data);
+  });
+})();
+</script>
+</body>
+</html>

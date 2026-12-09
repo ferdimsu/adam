@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Sign up</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+label { display: block; margin: 10px 0 2px; }
+input { font: inherit; padding: 6px; width: 320px; }
+button { font: inherit; padding: 8px 16px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1 id="title">Sign up</h1>
+
+<form id="form" method="post" action="/account">
+<input type="hidden" name="action" value="signup">
+<label for="email">Email</label>
+<input id="email" name="email" type="text" autocomplete="off">
+
+<label for="password">Choose a password</label>
+<input id="password" name="password" type="password" autocomplete="off">
+
+<label for="confirm">Enter it again</label>
+<input id="confirm" name="confirm" type="password" autocomplete="off">
+
+<button id="submit" type="submit">Create account</button>
+</form>
+</body>
+</html>

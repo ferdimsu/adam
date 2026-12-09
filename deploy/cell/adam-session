@@ -1,0 +1,31 @@
+#!/bin/bash
+# The loop container's main process, under tini: a tmux session `agent` whose
+# window runs adam-loop with this command's arguments. The container lives as
+# long as the session does; a person attaches to it with
+# `docker exec -it NAME tmux attach -t agent`.
+#
+# A stop signal (docker stop) ends the tmux server, which hangs up on the loop
+# in the window, and then this script, once a streamed loop's supervisor has
+# ended: hung up on, it closes its loop in order and writes its last line,
+# which takes it up to eight seconds.
+
+set -u
+
+tmux new-session -d -s agent adam-loop "$@" || exit 1
+
+stop() {
+  tmux kill-server 2>/dev/null
+  local tries=0
+  while [ "$tries" -lt 30 ] && pgrep -u "$(id -u)" -f 'adam run ' >/dev/null 2>&1; do
+    sleep 0.5
+    tries=$((tries + 1))
+  done
+  exit 0
+}
+trap stop TERM INT HUP
+
+# sleep in the background and wait for it, so that a signal is taken at once.
+while tmux has-session -t agent 2>/dev/null; do
+  sleep 2 &
+  wait $!
+done

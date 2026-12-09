@@ -1,0 +1,144 @@
+# Adam daemon configuration. No secrets here: the agent can read this file.
+
+[daemon]
+# Where the agent's tools listen. The loop reaches them at http://<host>:<port>/mcp.
+# They ask for no password, so keep host on this machine. The daemon refuses any
+# other address unless you also set allow_remote = true.
+host = "127.0.0.1"
+port = 8765
+
+[browser]
+# Chrome to run. Leave it out to use ADAM_CHROME, else the installed Google Chrome.
+# executable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# One profile folder per identity: it keeps that identity's cookies and logins.
+# This is the profile the agent uses unless it names another one.
+profile = "default"
+# Where profile folders live. Never inside this agent home: the agent could read them.
+profiles_dir = "~/.adam/profiles"
+# true runs Chrome without a window. For tests and development only: Chrome then
+# calls itself "HeadlessChrome", which every site sees. On a server without a
+# screen, keep this false and give Chrome a virtual display (for example Xvfb).
+headless = false
+# One proxy for every profile, "http://host:port" or "socks5://host:port". It is
+# used only while the pool of proxies under [proxies] is empty.
+# proxy = "socks5://127.0.0.1:1080"
+# Time zone the browser reports (IANA name); leave it out for this machine's.
+# timezone = "America/New_York"
+# Language the browser asks sites for; leave it out for this machine's.
+# locale = "en-US"
+# Window size in pixels, width and height.
+window_size = [1280, 800]
+# Pace of the browser's pointer and typing: 1.0 like a person, 0 as fast as possible.
+human_speed = 1.0
+# Whether the agent may run its own JavaScript in pages (the evaluate step).
+allow_evaluate = true
+# The agent opens tabs by name, so that several of its subagents can work at
+# once. Most tabs one profile's browser may have open:
+max_tabs = 8
+# The agent can create more profiles, for more identities, but not delete any:
+# to remove one, delete its folder yourself. Most profiles that may exist, and
+# most that may have a browser running at the same time (each costs memory):
+max_profiles = 10
+max_running_profiles = 3
+
+[handoff]
+# Where the page listens through which a person takes over the browser; it has a
+# port of its own, apart from the agent's tools. To reach it from another device,
+# set host to this machine's address on a private network (such as its Tailscale
+# IP), or keep it here and forward the port: ssh -L 8766:127.0.0.1:8766 <machine>.
+host = "127.0.0.1"
+port = 8766
+# What links for a person start with; it must reach the address above from their
+# device. Leave it out for http://<host>:<port>.
+# base_url = "http://100.64.0.5:8766"
+# How long a person has to finish a request before it expires.
+timeout_minutes = 15
+# Every request for a person is recorded, with its link, in requests.jsonl in
+# the vault's folder, a file only its owner may read: one line of JSON when it
+# is made and one when it ends. `adam requests` shows the open ones. notify
+# names a command the daemon runs each time such a line is written, given the
+# line on its input: a script that sends the link to your phone, for example.
+# It is split like a command line and run without a shell, in the vault's
+# folder, for at most 30 seconds; the agent's request does not wait for it,
+# and a failure is noted in the daemon's output. It runs as the daemon's user,
+# with its access to the vault and the browser profiles, so it is yours alone
+# to set, and so is the program it names: keep that out of the folders the
+# agent writes (wiki/ and workspace/). The agent can read this file but not
+# change it. Whoever the command passes a link to can work the browser until
+# the request ends. Empty: none.
+notify = ""
+# true also serves a view-only watch on the desk: a page that shows, live, the
+# page the agent is working on, and follows it from tab to tab. Nothing done on
+# that page reaches the browser. `adam watch` prints its link, whose key is
+# kept in watch.key in the vault's folder, a file only its owner may read, and
+# `adam watch --new` replaces the key, which cuts off whoever has the old link.
+# Whoever has the link sees what the browser shows: a password field shows
+# dots as it does to anyone, but a key or code a page shows in clear is seen.
+# Up to 4 people watch at once. It takes effect the next time the daemon starts.
+# Off unless set here.
+# watch = true
+
+[vault]
+# The accounts the agent may use, with their passwords, managed with
+# `adam account`. Never inside this agent home: the agent could read it.
+file = "~/.adam/vault.json"
+# Whether the agent may add to it: accounts of its own for sites it signs up
+# to, and secrets made at random for it, whose values it is never told (a new
+# password a site asks it to choose, for example). It cannot replace or delete
+# a secret, delete an account, or change any account's sites; `adam account
+# list` shows what it added. With false, only you add accounts and secrets.
+agent_writes = true
+# Most accounts and secrets the agent may add, so that a confused agent cannot
+# fill the vault. Only you can remove them, with `adam account remove`.
+max_agent_accounts = 100
+max_agent_secrets = 500
+
+[proxies]
+# The pool of proxies the profiles go out through, with their passwords, managed
+# with `adam proxy`. Each profile is given one the first time it is used and keeps
+# it for good, so that its accounts are always seen from the same address; there
+# can be as many profiles as there are proxies. Never inside this agent home: the
+# agent could read it.
+file = "~/.adam/proxies.json"
+
+[shell]
+# Whether the agent's shell commands may reach other machines: fetch code and
+# packages, push, work on a server over ssh. The browser reaches every site
+# either way, so false keeps nothing from leaving; it confines the agent to
+# the browser. What the shell sends leaves directly from this machine, under
+# its own address, never through a profile's proxy: the agent is told to keep
+# websites to the browser. Which files the shell may read and write does not
+# change with it. It takes effect the next time `adam run` starts.
+network = true
+
+[manager]
+# Each time the agent wants to end a turn, a manager decides whether it goes on,
+# and with what: a fresh run of the loop's own model that reads the agent home,
+# the agent's last message and its recent work, and changes nothing. Its answer
+# reaches the agent as its next message, starting with [manager]. Whatever it
+# says, an agent that would stop with nothing to wake it again (running
+# background work, or a wake-up it set) is told once to set that first. A
+# manager that fails counts as a rest. false switches all of this off from
+# the agent's next stop; true again needs a new start of `adam run`.
+enabled = true
+# What the business is judged on, in a sentence, such as "paying customers".
+# Empty: the manager works it out from the agent's instructions and wiki.
+goal = ""
+# The model the manager thinks with, such as "opus" or "sonnet". Empty: the
+# loop's own default.
+model = ""
+# The manager is asked at most this often, in minutes; any other stop passes
+# without it, so work it hands out ends in a rest. Each question costs a run of
+# the model, whatever the answer. 0 asks it at every stop.
+every_minutes = 120
+# Most assignments in one day (UTC); past this number the manager is not
+# asked, and only the wake-up rule is left.
+max_assignments_per_day = 6
+# How long the manager may think about one stop; then the stop counts as a rest.
+timeout_minutes = 10
+# Where every decision is recorded (decisions.jsonl, one line each) and where
+# `adam run` keeps what signs the loop in, for the manager: a loop may hide its
+# sign-in from the commands it runs. Never inside this agent home. In a cell
+# it lies in the agent's own home folder, which the agent can read, as it can
+# the loop's own sign-in.
+folder = "~/.adam/manager"

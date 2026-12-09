@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Shadow</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+#host { display: block; border: 1px solid #999; padding: 12px; }
+</style>
+</head>
+<body>
+<h1 id="title">Shadow</h1>
+<p id="light-text">This paragraph is in the ordinary page.</p>
+<div id="host"></div>
+<p>Clicks seen from outside: <span id="light-status">0</span></p>
+
+<script>
+(() => {
+  const host = document.getElementById('host');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = `
+    <style>button, input { font: inherit; padding: 8px 16px; }</style>
+    <p id="shadow-text">This paragraph is inside the shadow root.</p>
+    <button id="shadow-button" type="button">Button in the shadow root</button>
+    <input id="shadow-input" type="text" autocomplete="off" aria-label="Field in the shadow root">
+    <p id="shadow-status">Not clicked</p>
+  `;
+  let clicks = 0;
+  root.getElementById('shadow-button').addEventListener('click', () => {
+    clicks += 1;
+    root.getElementById('shadow-status').textContent = 'Clicked ' + clicks;
+    document.getElementById('light-status').textContent = String(clicks);
+  });
+})();
+</script>
+</body>
+</html>

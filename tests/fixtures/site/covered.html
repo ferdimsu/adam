@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Covered</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+button { font: inherit; padding: 8px 16px; }
+#stage { position: relative; width: 360px; height: 120px; display: flex; align-items: center; justify-content: center; border: 1px solid #999; }
+#overlay { position: absolute; inset: 0; background: rgba(40, 40, 40, 0.6); color: #fff; padding: 4px 8px; }
+#hidden-button { display: none; }
+#invisible-button { visibility: hidden; }
+</style>
+</head>
+<body>
+<h1 id="title">Covered</h1>
+
+<div id="stage">
+<button id="covered" type="button">Covered button</button>
+<div id="overlay">Overlay</div>
+</div>
+<p>Covered button: <span id="covered-status">Not clicked</span></p>
+<p>Overlay: <span id="overlay-status">present</span>, clicks on it: <span id="overlay-clicks">0</span></p>
+<button id="remove-overlay" type="button">Remove the overlay</button>
+
+<h2 id="hidden-heading">Hidden elements</h2>
+<p>Below are a button with display: none and one with visibility: hidden.</p>
+<button id="hidden-button" type="button">Button with display none</button>
+<button id="invisible-button" type="button">Button with visibility hidden</button>
+<p>Hidden buttons clicked: <span id="hidden-status">0</span></p>
+
+<script>
+(() => {
+  const show = (id, value) => { document.getElementById(id).textContent = String(value); };
+  const overlay = document.getElementById('overlay');
+
+  document.getElementById('covered').addEventListener('click', () => {
+    show('covered-status', 'Clicked');
+  });
+  let overlayClicks = 0;
+  overlay.addEventListener('click', () => {
+    overlayClicks += 1;
+    show('overlay-clicks', overlayClicks);
+  });
+  document.getElementById('remove-overlay').addEventListener('click', () => {
+    overlay.remove();
+    show('overlay-status', 'removed');
+  });
+
+  // Only a click made from script can reach these two; the count shows it.
+  let hiddenClicks = 0;
+  for (const id of ['hidden-button', 'invisible-button']) {
+    document.getElementById(id).addEventListener('click', () => {
+      hiddenClicks += 1;
+      show('hidden-status', hiddenClicks);
+    });
+  }
+})();
+</script>
+</body>
+</html>

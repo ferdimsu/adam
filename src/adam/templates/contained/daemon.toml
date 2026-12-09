@@ -1,0 +1,6 @@
+# They ask for no password. In a cell the loop reaches them under this name, on the
+# cell's private network, which only the cell's two containers are on, and no port
+# for them is published: keep it that way. That is why allow_remote is true here.
+host = "daemon"
+port = 8765
+allow_remote = true

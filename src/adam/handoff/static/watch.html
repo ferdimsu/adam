@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Adam: watching the browser</title>
+<link rel="icon" href="data:,">
+<style nonce="[[NONCE]]">
+:root {
+  color-scheme: light dark;
+  --ground: #f3f3ef; --card: #ffffff; --ink: #1b1b19; --quiet: #63635c; --line: #d6d6ce;
+  --accent: #1d57c4; --good: #1b7a3d; --warn: #8f5b00; --bad: #a62b2b;
+  --veil: rgba(243, 243, 239, 0.88);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #151514; --card: #21211f; --ink: #ecece6; --quiet: #a5a59c; --line: #3b3b37;
+    --accent: #7aa7ff; --good: #63c486; --warn: #e0ac4a; --bad: #f08a8a;
+    --veil: rgba(21, 21, 20, 0.88);
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.page {
+  max-width: 1440px; margin: 0 auto;
+  padding: 12px max(12px, env(safe-area-inset-right)) 24px max(12px, env(safe-area-inset-left));
+}
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 2px 10px; }
+h1 { margin: 0; font-size: 18px; line-height: 1.25; }
+h2 { margin: 0 0 6px; font-size: 18px; }
+p { margin: 0; }
+.state {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card);
+  font-size: 13px; font-weight: 600; color: var(--warn); white-space: nowrap;
+}
+.state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.state[data-state="live"] { color: var(--good); }
+.state[data-state="busy"], .state[data-state="reconnecting"] { color: var(--bad); }
+.state[data-state="finished"] { color: var(--quiet); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+.quiet { color: var(--quiet); font-size: 13px; }
+#view-only { margin-bottom: 8px; }
+#location { display: flex; flex-direction: column; gap: 0; margin-bottom: 8px; min-height: 38px; }
+#page-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#address { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#page-url {
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--quiet);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.badge {
+  flex: none; padding: 0 7px; border: 1px solid var(--accent); border-radius: 999px;
+  color: var(--accent); font-size: 12px; font-weight: 600; line-height: 1.5; white-space: nowrap;
+}
+#handoff { margin-bottom: 8px; color: var(--warn); font-weight: 600; }
+#stage {
+  position: relative; overflow: auto; min-height: 150px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--ground);
+}
+#view { display: block; margin: 0 auto; user-select: none; -webkit-user-select: none; }
+#veil {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  padding: 16px; text-align: center; background: var(--veil); font-weight: 600;
+}
+</style>
+</head>
+<body>
+<div class="page">
+<header>
+<h1>Adam: watching the browser</h1>
+<span id="state" class="state" data-state="connecting" role="status">Connecting</span>
+</header>
+
+<main id="open">
+<section class="card" id="live">
+<p class="quiet" id="view-only">View only. Nothing you do on this page reaches the browser. You
+see what the browser shows, including anything a page shows in clear.</p>
+<div id="location">
+<span id="page-title">&nbsp;</span>
+<div id="address">
+<span class="badge" id="tab-badge" hidden></span>
+<span id="page-url">&nbsp;</span>
+</div>
+</div>
+<p id="handoff" role="status" hidden></p>
+<div id="stage">
+<canvas id="view" width="1280" height="720" aria-label="The page the agent's browser shows, live. View only."></canvas>
+<div id="veil">Connecting…</div>
+</div>
+</section>
+</main>
+
+<section class="card" id="closed" hidden>
+<h2 id="closed-title"></h2>
+<p id="closed-text"></p>
+</section>
+</div>
+
+<script nonce="[[NONCE]]">
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const BASE = location.pathname.replace(/\/+$/, '');
+  const CLOSE_BUSY = 4409, CLOSE_ENDED = 4410, CLOSE_REPLACED_LINK = 4403;
+  const stateEl = $('state'), stage = $('stage'), view = $('view'), veilEl = $('veil');
+  const context = view.getContext('2d');
+
+  let socket = null;
+  let over = false;
+  let attempts = 0;
+  let retryTimer = 0;
+  let heartbeatTimer = 0;
+  let viewport = { w: 1280, h: 720 };
+  let haveFrame = false;
+  let showing = false;
+  let hiddenTab = false;
+
+  function setState(state, text) {
+    stateEl.dataset.state = state;
+    stateEl.textContent = text;
+  }
+
+  function veil(text) {
+    veilEl.textContent = text || '';
+    veilEl.hidden = !text;
+  }
+
+  // Only what keeps the picture coming: acknowledgements, heartbeats, and
+  // whether this page can be seen.
+  function send(message) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  }
+
+  function connect() {
+    if (over) return;
+    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ws = new WebSocket(scheme + location.host + BASE + '/live');
+    ws.binaryType = 'arraybuffer';
+    socket = ws;
+    let header = null;
+    let opened = false;
+    ws.onopen = () => { opened = true; };
+    ws.onmessage = (event) => {
+      if (typeof event.data !== 'string') {
+        if (header) drawFrame(header, event.data);
+        header = null;
+        return;
+      }
+      let message = null;
+      try { message = JSON.parse(event.data); } catch (error) { return; }
+      if (message.t === 'frame') header = message; else handle(message);
+    };
+    ws.onclose = (event) => {
+      if (socket !== ws) return;
+      socket = null;
+      clearInterval(heartbeatTimer);
+      if (over) return;
+      if (event.code === CLOSE_REPLACED_LINK) { close('replaced'); return; }
+      if (event.code === CLOSE_BUSY) {
+        setState('busy', 'Full');
+        veil('As many people watch as may at once. Trying again…');
+        retry(5000);
+        return;
+      }
+      if (event.code === CLOSE_ENDED) {
+        setState('reconnecting', 'Stopped');
+        veil('The daemon has stopped. This page connects again when it is back.');
+      } else {
+        setState('reconnecting', 'Reconnecting');
+        veil('Connection lost. Reconnecting…');
+      }
+      if (!opened) checkLink();
+      retry(Math.min(500 * Math.pow(2, attempts), 10000));
+      attempts += 1;
+    };
+  }
+
+  function retry(delay) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, delay);
+  }
+
+  // A link that no longer works refuses the connection without saying why.
+  function checkLink() {
+    fetch(BASE, { cache: 'no-store' }).then((response) => {
+      if (response.status === 404) close('missing');
+    }, () => {});
+  }
+
+  function showVeil() {
+    if (!showing) return;
+    if (hiddenTab) veil('The browser does not draw this tab right now, so it cannot be shown.');
+    else if (haveFrame) veil('');
+    else veil('Waiting for the page…');
+  }
+
+  function handle(message) {
+    switch (message.t) {
+      case 'hello':
+        attempts = 0;
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => send({ t: 'hb' }), message.heartbeat * 1000);
+        setState('connecting', 'Connected');
+        tellSeen();
+        break;
+      case 'watch': watchState(message); break;
+      case 'page':
+        $('page-title').textContent = message.title || 'Untitled page';
+        $('page-url').textContent = message.url;
+        break;
+      case 'visible':
+        hiddenTab = !message.visible;
+        showVeil();
+        break;
+    }
+  }
+
+  // Whether this page can be seen: the server films nothing for a page in a hidden tab.
+  function tellSeen() {
+    send({ t: 'seen', visible: document.visibilityState === 'visible' });
+  }
+  document.addEventListener('visibilitychange', tellSeen);
+
+  function watchState(message) {
+    const was = showing ? $('tab-badge').textContent : null;
+    showing = Boolean(message.showing);
+    const badge = $('tab-badge');
+    const handoff = $('handoff');
+    if (!showing) {
+      haveFrame = false;
+      hiddenTab = false;
+      badge.hidden = true;
+      $('page-title').textContent = ' ';
+      $('page-url').textContent = ' ';
+      setState('connecting', 'Nothing to show');
+      if (message.unseen) veil('Paused while this page is hidden.');
+      else if (message.trouble) veil('The page cannot be shown right now. Trying again…');
+      else veil('The agent’s browser shows nothing right now: it has no page open, '
+        + 'or has not been used since the daemon started.');
+      handoff.hidden = !message.busy;
+      handoff.textContent = 'A person has been asked for help.';
+      return;
+    }
+    badge.textContent = 'Profile ' + message.profile + ', tab ' + message.tab;
+    badge.hidden = false;
+    if (was !== null && was !== badge.textContent) { haveFrame = false; hiddenTab = false; }
+    handoff.hidden = !message.handoff;
+    handoff.textContent = message.handoff === 'here'
+      ? 'A person is working on this page now: you see what they do.'
+      : 'A person is working on another tab of the agent’s now.';
+    showVeil();
+  }
+
+  function drawFrame(header, buffer) {
+    const blob = new Blob([buffer], { type: 'image/jpeg' });
+    const acknowledge = () => send({ t: 'ack', seq: header.seq });
+    const show = (image, width, height) => {
+      if (view.width !== width || view.height !== height) {
+        view.width = width;
+        view.height = height;
+      }
+      context.drawImage(image, 0, 0);
+      const resized = viewport.w !== header.w || viewport.h !== header.h;
+      viewport = { w: header.w, h: header.h };
+      if (!haveFrame || resized) { haveFrame = true; layout(); }
+      if (showing && !hiddenTab) veil('');
+      if (stateEl.dataset.state !== 'live') setState('live', 'Live');
+      acknowledge();
+    };
+    if (window.createImageBitmap) {
+      createImageBitmap(blob).then((bitmap) => {
+        show(bitmap, bitmap.width, bitmap.height);
+        if (bitmap.close) bitmap.close();
+      }, acknowledge);
+      return;
+    }
+    const image = new Image();
+    const url = URL.createObjectURL(blob);
+    image.onload = () => { show(image, image.naturalWidth, image.naturalHeight); URL.revokeObjectURL(url); };
+    image.onerror = () => { URL.revokeObjectURL(url); acknowledge(); };
+    image.src = url;
+  }
+
+  // The picture fits the window, as large as it is in the browser at most.
+  function layout() {
+    const tallest = Math.max(window.innerHeight * 0.8, 220);
+    const fit = Math.min(stage.clientWidth / viewport.w, tallest / viewport.h, 1);
+    const width = Math.max(Math.floor(viewport.w * fit), 1);
+    view.style.width = width + 'px';
+    view.style.height = Math.round(width * viewport.h / viewport.w) + 'px';
+  }
+  window.addEventListener('resize', layout);
+
+  const ENDINGS = {
+    replaced: ['This link no longer works', 'The watch’s key was replaced. Ask the operator for the new link.'],
+    missing: ['Nothing here', 'This link does not lead to the watch. It may be mistyped, replaced, or the watch is off.'],
+  };
+
+  function close(why) {
+    if (over) return;
+    over = true;
+    clearTimeout(retryTimer);
+    clearInterval(heartbeatTimer);
+    if (socket) socket.close();
+    $('closed-title').textContent = ENDINGS[why][0];
+    $('closed-text').textContent = ENDINGS[why][1];
+    $('open').hidden = true;
+    $('closed').hidden = false;
+    setState('finished', 'Closed');
+  }
+
+  layout();
+  connect();
+})();
+</script>
+</body>
+</html>

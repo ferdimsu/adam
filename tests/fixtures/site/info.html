@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Info</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 900px; }
+button { font: inherit; padding: 8px 16px; }
+table { border-collapse: collapse; margin-bottom: 12px; }
+th, td { border: 1px solid #999; padding: 2px 8px; text-align: left; }
+</style>
+</head>
+<body>
+<h1 id="title">Info</h1>
+<table id="info">
+<tbody>
+<tr><th>navigator.webdriver</th><td id="webdriver"></td></tr>
+<tr><th>navigator.language</th><td id="language"></td></tr>
+<tr><th>navigator.languages</th><td id="languages"></td></tr>
+<tr><th>Time zone</th><td id="timezone"></td></tr>
+<tr><th>User agent</th><td id="user-agent"></td></tr>
+<tr><th>Viewport</th><td id="viewport"></td></tr>
+<tr><th>document.cookie</th><td id="cookie"></td></tr>
+</tbody>
+</table>
+<button id="set-cookie" type="button">Set the cookie</button>
+<button id="clear-cookie" type="button">Clear the cookie</button>
+
+<script>
+(() => {
+  const show = (id, value) => { document.getElementById(id).textContent = String(value); };
+  const showCookie = () => show('cookie', document.cookie || '(none)');
+
+  show('webdriver', navigator.webdriver);
+  show('language', navigator.language);
+  show('languages', navigator.languages.join(', '));
+  show('timezone', Intl.DateTimeFormat().resolvedOptions().timeZone);
+  show('user-agent', navigator.userAgent);
+  show('viewport', innerWidth + 'x' + innerHeight);
+  showCookie();
+
+  // Max-Age makes it a stored cookie, so it outlives the browser session.
+  document.getElementById('set-cookie').addEventListener('click', () => {
+    document.cookie = 'fixture=on; Path=/; Max-Age=86400; SameSite=Lax';
+    showCookie();
+  });
+  document.getElementById('clear-cookie').addEventListener('click', () => {
+    document.cookie = 'fixture=; Path=/; Max-Age=0; SameSite=Lax';
+    showCookie();
+  });
+})();
+</script>
+</body>
+</html>

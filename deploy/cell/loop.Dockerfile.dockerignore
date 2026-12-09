@@ -1,0 +1,12 @@
+# The build needs Adam's package and this folder's scripts, nothing else.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!.python-version
+!src
+!deploy/cell/adam-session
+!deploy/cell/adam-loop
+!deploy/cell/tmux.conf
+**/__pycache__

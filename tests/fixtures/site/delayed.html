@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Delayed</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+button { font: inherit; padding: 8px 16px; }
+.box { border: 1px solid #999; padding: 8px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1 id="title">Delayed</h1>
+<p>Everything on this page changes once, 600 ms after it loads.</p>
+
+<p>Status: <span id="status">Loading</span></p>
+<div id="slot"></div>
+<p id="reveals" class="box" hidden>Revealed after the delay</p>
+<p id="disappears" class="box">Removed after the delay</p>
+<p id="hides" class="box">Hidden after the delay</p>
+
+<h2 id="more-heading">On demand</h2>
+<button id="load-more" type="button">Load more</button>
+<p>Loads started: <span id="load-count">0</span></p>
+<div id="more-slot"></div>
+
+<script>
+(() => {
+  const DELAY_MS = 600;
+  const paragraph = (id, text) => {
+    const p = document.createElement('p');
+    p.id = id;
+    p.className = 'box';
+    p.textContent = text;
+    return p;
+  };
+
+  setTimeout(() => {
+    document.getElementById('slot').append(paragraph('appears', 'Added after the delay'));
+    document.getElementById('reveals').hidden = false;
+    document.getElementById('disappears').remove();
+    document.getElementById('hides').style.display = 'none';
+    document.getElementById('status').textContent = 'Ready';
+  }, DELAY_MS);
+
+  // Only the first click adds #loaded, so its id stays unique.
+  let loads = 0;
+  document.getElementById('load-more').addEventListener('click', () => {
+    loads += 1;
+    document.getElementById('load-count').textContent = String(loads);
+    if (loads > 1) return;
+    setTimeout(() => {
+      document.getElementById('more-slot').append(paragraph('loaded', 'More content loaded'));
+    }, DELAY_MS);
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+[project]
+name = "adam"
+version = "0.1.0"
+description = "A harness that runs unmodified Claude Code or Codex as an always-on agent, with a browser, a vault and a way to call a person."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Ferdinand Masuch" }
+]
+keywords = ["agents", "claude-code", "codex", "mcp", "browser"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.14",
+]
+requires-python = ">=3.14"
+dependencies = [
+    "mcp>=2.3.0",
+    "websockets>=17.4",
+]
+
+[project.urls]
+Repository = "https://github.com/ferdimsu/adam"
+Issues = "https://github.com/ferdimsu/adam/issues"
+
+[project.scripts]
+adam = "adam.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.basedpyright]
+include = ["src", "tests"]
+# Pyright's strict rule set. basedpyright's own default adds rules on top that
+# do not fit this code: Chrome's messages are JSON, so `Any` is their true type,
+# and most answers to a command are rightly ignored.
+typeCheckingMode = "strict"
+executionEnvironments = [
+    # The tests look at the insides of what they test.
+    { root = "tests", reportPrivateUsage = false },
+    { root = "src" },
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# Errors and import order. The style of the code is not a formatter's: do not
+# run `ruff format` over it.
+select = ["E4", "E7", "E9", "F", "I"]

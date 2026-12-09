@@ -1,0 +1,51 @@
+#!/bin/bash
+# The entrypoint of the daemon's image, under tini: a display for the browser,
+# then the command it was given, as the process that is told to stop.
+#
+# The browser runs with a window, as on a desktop, on a virtual display: Xvfb
+# on $DISPLAY at $ADAM_SCREEN (width x height x depth), with openbox as its
+# window manager, so that windows get the focus and popups a place. The
+# command replaces this script, so a stop signal reaches it alone: the daemon
+# then quits its browsers while the display is still there, and their
+# profiles are written out. The display ends with the container.
+
+set -eu
+
+: "${DISPLAY:=:99}"
+: "${ADAM_SCREEN:=1920x1080x24}"
+export DISPLAY
+number="${DISPLAY#:}"
+number="${number%%.*}"
+logs=/tmp/adam-display
+mkdir -p "$logs"
+
+fail() {
+  echo "adam-display: $1" >&2
+  if [ -n "${2:-}" ] && [ -s "$2" ]; then
+    echo "--- the last lines of $2" >&2
+    tail -n 20 "$2" >&2
+  fi
+  exit 70
+}
+
+# A container that starts again keeps its files: what the display left behind
+# when it was stopped would make the new one refuse to start.
+rm -f "/tmp/.X$number-lock" "/tmp/.X11-unix/X$number"
+
+Xvfb "$DISPLAY" -screen 0 "$ADAM_SCREEN" -nolisten tcp >"$logs/xvfb.log" 2>&1 &
+display=$!
+tries=0
+until [ -S "/tmp/.X11-unix/X$number" ]; do
+  kill -0 "$display" 2>/dev/null || fail "the display did not start (ADAM_SCREEN is $ADAM_SCREEN)" "$logs/xvfb.log"
+  tries=$((tries + 1))
+  [ "$tries" -lt 100 ] || fail "the display was not there after ten seconds" "$logs/xvfb.log"
+  sleep 0.1
+done
+
+openbox >"$logs/openbox.log" 2>&1 &
+manager=$!
+sleep 0.2
+kill -0 "$manager" 2>/dev/null || fail "the window manager did not start" "$logs/openbox.log"
+
+[ $# -gt 0 ] || fail "no command to run in the display"
+exec "$@"

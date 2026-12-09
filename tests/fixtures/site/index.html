@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Index</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+button { font: inherit; padding: 8px 16px; }
+</style>
+</head>
+<body>
+<h1 id="title">Fixture site</h1>
+<p id="intro">Local pages with known content for testing the Chrome driver.</p>
+
+<h2 id="pages-heading">Pages</h2>
+<ul id="pages">
+<li><a id="link-form" href="form.html">Form</a></li>
+<li><a id="link-delayed" href="delayed.html">Delayed</a></li>
+<li><a id="link-long" href="long.html">Long</a></li>
+<li><a id="link-list" href="list.html">List</a></li>
+<li><a id="link-events" href="events.html">Events</a></li>
+<li><a id="link-iframe" href="iframe.html">Iframe</a></li>
+<li><a id="link-shadow" href="shadow.html">Shadow</a></li>
+<li><a id="link-info" href="info.html">Info</a></li>
+<li><a id="link-dialogs" href="dialogs.html">Dialogs</a></li>
+<li><a id="link-covered" href="covered.html">Covered</a></li>
+<li><a id="link-article" href="article.html">Article</a></li>
+</ul>
+<p><a id="link-new-tab" href="article.html" target="_blank">Article in a new tab</a></p>
+
+<h2 id="button-heading">Button</h2>
+<p id="message">Not clicked yet</p>
+<p>Clicks: <span id="click-count">0</span></p>
+<button id="change" type="button">Change the text</button>
+
+<script>
+(() => {
+  let clicks = 0;
+  document.getElementById('change').addEventListener('click', () => {
+    clicks += 1;
+    document.getElementById('click-count').textContent = String(clicks);
+    document.getElementById('message').textContent = 'Clicked';
+  });
+})();
+</script>
+</body>
+</html>

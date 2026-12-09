@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: Iframe inner</title>
+<link rel="icon" href="data:,">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 16px; }
+button, input { font: inherit; padding: 8px 16px; }
+</style>
+</head>
+<body>
+<h1 id="inner-title">Inside the frame</h1>
+<p id="inner-text">This paragraph is in the inner page.</p>
+<button id="inner-button" type="button">Button in the frame</button>
+<input id="inner-input" type="text" autocomplete="off" aria-label="Field in the frame">
+<p id="inner-status">Not clicked</p>
+
+<script>
+(() => {
+  let clicks = 0;
+  document.getElementById('inner-button').addEventListener('click', () => {
+    clicks += 1;
+    document.getElementById('inner-status').textContent = 'Clicked ' + clicks;
+    if (parent !== window) parent.postMessage('clicked ' + clicks, location.origin);
+  });
+})();
+</script>
+</body>
+</html>
