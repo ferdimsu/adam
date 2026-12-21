@@ -53,7 +53,9 @@ label=adam.cell
 usage() {
   cat <<EOF
 Usage: cell.sh build
+       cell.sh built
        cell.sh adam   --cell DIR ARGUMENTS...
+       cell.sh check  --cell DIR [--seccomp FILE]
        cell.sh up     --cell DIR [options] [-- LOOP ARGUMENTS...]
        cell.sh attach [--name NAME]
        cell.sh links  [--name NAME] [--follow]
@@ -82,9 +84,12 @@ in the loop's reach.
 
 build   Build the two images: the daemon's, with the browser, and the loop's.
         Fetches from the network. After Adam has changed, build again.
+built   Succeed if both images named by the build settings are available.
 adam    Run the adam command for the cell's home and state, in the daemon's
         image: \`init --contained\` first, then \`account set github\`,
         \`proxy add\` and the like.
+check   Check the images and settings, then start the browser on a temporary
+        profile and read a local page with the daemon's display and sandbox.
 up      Start the cell: the network, then the daemon, then the loop in the tmux
         session \`agent\`. Both containers start again after a reboot.
 attach  Attach to the loop's tmux session, where the loop runs and where you
@@ -112,11 +117,18 @@ Options:
   --follow               links: keep printing the daemon's output
   --dry-run              up: check everything, then print the commands instead
                          of running them
+  --settings FILE        up --dry-run: check FILE in place of
+                         DIR/home/adam.toml, before a cell that may be running
+                         is taken down for it
 
 Environment:
   ADAM_BASE_IMAGE        build the daemon's image on this image instead of
                          Debian with its Chromium: for another browser (see
                          docs/browser.md, "A browser of your own")
+  ADAM_BROWSER_EXECUTABLE
+                         check and up: absolute path to the executable in a
+                         Linux browser bundle. The daemon gets its entire
+                         folder read-only. Leave [browser] executable unset.
   ADAM_DAEMON_PLATFORM   build the daemon's image for this platform, such as
                          linux/amd64, when the base image is not made for
                          this machine's own (it is then run for the platform
@@ -232,6 +244,7 @@ runtime=""
 dns=""
 follow=0
 dry_run=0
+settings=""
 
 # Reads the options the command allows (a list such as "--name --dry-run");
 # what follows them stays in `rest`.
@@ -259,6 +272,7 @@ parse() {
           --cpuset) cpuset="$2" ;;
           --runtime) runtime="$2" ;;
           --dns) dns="$2" ;;
+          --settings) settings="$2" ;;
         esac
         shift 2
         ;;
@@ -310,13 +324,22 @@ cmd_build() {
   echo "Built $loop_image."
 }
 
+cmd_built() {
+  [ $# -eq 0 ] || die "built takes no arguments"
+  docker image inspect "$daemon_image" "$loop_image" >/dev/null 2>&1
+}
+
+select_daemon() {
+  cell_image "$cell"
+  docker image inspect "$daemon_image" >/dev/null 2>&1 || die "no image $daemon_image here: run '$0 build' first."
+  run_platform
+}
+
 cmd_adam() {
   { [ "${1:-}" = --cell ] && [ $# -ge 2 ]; } || die "say which cell first: $0 adam --cell DIR ARGUMENTS..."
   cell="$2"; shift 2
   mkdir -p "$cell"
-  cell_image "$cell"
-  docker image inspect "$daemon_image" >/dev/null 2>&1 || die "no image $daemon_image here: run '$0 build' first."
-  run_platform
+  select_daemon
   make_folders "$cell/home" "$cell/state"
   cell="$(real_path "$cell")"
   local terminal=(--interactive)
@@ -333,6 +356,103 @@ cmd_adam() {
         exit 1
       done
       exec adam "$@"' "$state_inside" ${@+"$@"}
+}
+
+# A Linux distribution of Chrome needs the libraries and resources beside
+# its executable. Mount the whole bundle in the daemon, never in the loop.
+browser_bundle() {
+  local exe="${ADAM_BROWSER_EXECUTABLE:-}" folder inside=/opt/adam-browser-bundle
+  [ -n "$exe" ] || return 0
+  [[ "$exe" = /* && "$exe" != *:* && "$exe" != *[[:cntrl:]]* ]] \
+    || die "ADAM_BROWSER_EXECUTABLE must be an absolute path without colons or control characters."
+  [ -f "$exe" ] && [ -x "$exe" ] && [ ! -L "$exe" ] \
+    || die "ADAM_BROWSER_EXECUTABLE must name an executable file in the bundle itself."
+  folder="$(cd -P "$(dirname "$exe")" && printf '%s/' "$PWD")"
+  folder="${folder%/}"
+  [[ ! "$folder" -ef / && "$folder" != *:* && "$folder" != *[[:cntrl:]]* ]] \
+    || die "ADAM_BROWSER_EXECUTABLE needs a dedicated bundle folder."
+  case "$cell/" in "$folder/"*) die "the browser bundle must not contain the cell." ;; esac
+  case "$folder/" in
+    "$cell/home/"*|"$cell/loop/"*|"$cell/state/"*) die "keep the browser bundle outside home, loop and state." ;;
+  esac
+  extra+=(--volume "$folder:$inside:ro" --env "ADAM_CHROME=$inside/${exe##*/}")
+}
+
+# Keep the offline check and the long-running daemon on the same display,
+# browser, user and system-call filter.
+daemon_options=()
+prepare_daemon() {
+  [ -n "$cell" ] || die "say which cell: --cell DIR"
+  [ -f "$cell/home/adam.toml" ] || die "no agent home in $cell. Create it first: $0 adam --cell $cell init --contained"
+  cell="$(real_path "$cell")"
+  select_daemon
+  docker image inspect "$loop_image" >/dev/null 2>&1 || die "no image $loop_image here: run '$0 build' first."
+  [ -n "$seccomp" ] || seccomp="$seccomp_default"
+  [ -f "$seccomp" ] || die "no system-call filter at $seccomp (--seccomp)"
+  seccomp="$(real_file "$seccomp")"
+  [ ! -d "$cell/daemon-options" ] || die "$cell/daemon-options is a folder; the cell's options for the daemon's container are a file there."
+  read_options "$cell/daemon-options"
+  local words="${#extra[@]} words"
+  [ ${#extra[@]} -ne 1 ] || words="one word"
+  [ ${#extra[@]} -eq 0 ] || note "the daemon's container also gets what $cell/daemon-options says ($words)."
+  browser_bundle
+  daemon_options=(${on_platform[@]+"${on_platform[@]}"}
+    --ulimit nofile=65536:65536 --shm-size 2g
+    --security-opt "seccomp=$seccomp" --user 1000:1000)
+}
+
+# Check settings against the browser and display the daemon will get.
+# In addition to the mounts passed by the caller, pass the cell's variables
+# and mounts, but no options that are for a container that stays.
+preflight() {
+  local home="$1"; shift
+  local seen=() word takes=0
+  for word in ${extra[@]+"${extra[@]}"}; do
+    if [ "$takes" = 1 ]; then seen+=("$word"); takes=0; continue; fi
+    case "$word" in
+      --env|-e|--env-file|--volume|-v|--mount) seen+=("$word"); takes=1 ;;
+      --env=*|--env-file=*|--volume=*|--mount=*) seen+=("$word") ;;
+    esac
+  done
+  docker run --rm ${on_platform[@]+"${on_platform[@]}"} --user 1000:1000 "$@" \
+    ${seen[@]+"${seen[@]}"} \
+    --entrypoint python -- "$daemon_image" /opt/adam-daemon/preflight.py "$home" "$state_inside" \
+    || die "$home/adam.toml does not fit the daemon's container; see above."
+}
+
+# The cell's own options for the browser check: all but those that only suit a
+# container that stays and has a network. Docker (28.0) refuses --restart
+# beside --rm and an address or alias without a network, a second --network
+# would give the check one, and a name is the running daemon's already.
+passing=()
+passing_options() {
+  local word skip=0
+  passing=()
+  for word in ${extra[@]+"${extra[@]}"}; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "${word%%=*}" in
+      --restart|--name|--cidfile|--publish|-p|--link|--mac-address|--network|--net|--network-alias|--net-alias|--ip|--ip6|--link-local-ip)
+        [[ "$word" = *=* ]] || skip=1 ;;
+      -p?*|--publish-all|-P|--detach|-d|--tty|-t) ;;
+      *) passing+=("$word") ;;
+    esac
+  done
+}
+
+cmd_check() {
+  parse "--cell --seccomp" ${@+"$@"}
+  no_arguments
+  prepare_daemon
+  # Only the settings file is needed. Check settings with empty writable
+  # folders in place of the real workspace, wiki, profiles and vault.
+  local home="$cell/home" permissions=uid=1000,gid=1000,mode=0700
+  local offline=(--network none --volume "$home/adam.toml:$home/adam.toml:ro")
+  preflight "$home" "${offline[@]}" --tmpfs "$state_inside:$permissions" \
+    --tmpfs "$home/wiki:$permissions" --tmpfs "$home/workspace:$permissions" >/dev/null
+  passing_options
+  exec docker run --rm "${daemon_options[@]}" "${offline[@]}" \
+    ${passing[@]+"${passing[@]}"} -- "$daemon_image" adam check --home "$home" \
+    'data:text/html,<title>ok</title><h1>the browser works</h1>'
 }
 
 # What the loop's container is to be run with, checked in its own image:
@@ -358,24 +478,27 @@ except ConfigError as error:
 '
 
 cmd_up() {
-  parse "--cell --name --loop --seccomp --cpuset --runtime --dns --dry-run" ${@+"$@"}
-  [ -n "$cell" ] || die "say which cell: --cell DIR"
+  parse "--cell --name --loop --seccomp --cpuset --runtime --dns --dry-run --settings" ${@+"$@"}
   case "$loop" in
     claude|codex) ;;
     *) die "--loop is claude or codex, not $loop" ;;
   esac
-  [ -f "$cell/home/adam.toml" ] || die "no agent home in $cell. Create it first: $0 adam --cell $cell init --contained"
-  cell="$(real_path "$cell")"
+  # Other settings are only for the checks: the containers read the home's own.
+  local instead=()
+  if [ -n "$settings" ]; then
+    [ "$dry_run" = 1 ] || die "--settings goes with --dry-run: the cell itself runs with DIR/home/adam.toml."
+    [ -f "$settings" ] || die "no settings at $settings (--settings)"
+    settings="$(real_file "$settings")"
+  fi
+  prepare_daemon
   local home="$cell/home" state="$cell/state" own="$cell/loop" folder
   for folder in wiki workspace; do
     [ -d "$home/$folder" ] || die "$home has no $folder/ folder; \`$0 adam --cell $cell init --contained\` makes it."
   done
-  cell_image "$cell"
-  docker image inspect "$daemon_image" >/dev/null 2>&1 || die "no image $daemon_image here: run '$0 build' first."
-  docker image inspect "$loop_image" >/dev/null 2>&1 || die "no image $loop_image here: run '$0 build' first."
-  run_platform
   [ ! -f "$cell/daemon-image" ] || note "the daemon's container runs $daemon_image, the image $cell/daemon-image names."
+  [ -z "$settings" ] || instead=(--volume "$settings:$home/adam.toml:ro")
   for folder in "$name-daemon" "$name-loop"; do
+    [ -z "$settings" ] || break
     if running "$folder"; then
       die "the container $folder runs already. Stop the cell first: $0 down --name $name"
     elif exists "$folder"; then
@@ -386,14 +509,6 @@ cmd_up() {
     die "there is a Docker network $name that cell.sh did not make, and the cell's network must be its own. Choose another --name."
   fi
 
-  [ -n "$seccomp" ] || seccomp="$seccomp_default"
-  [ -f "$seccomp" ] || die "no system-call filter at $seccomp (--seccomp)"
-  seccomp="$(real_file "$seccomp")"
-  [ ! -d "$cell/daemon-options" ] || die "$cell/daemon-options is a folder; the cell's options for the daemon's container are a file there."
-  read_options "$cell/daemon-options"
-  local words="${#extra[@]} words"
-  [ ${#extra[@]} -ne 1 ] || words="one word"
-  [ ${#extra[@]} -eq 0 ] || note "the daemon's container also gets what $cell/daemon-options says ($words)."
   make_folders "$state" "$own"
 
   # gVisor's runsc gives the loop a kernel of its own, when Docker has it.
@@ -439,7 +554,8 @@ cmd_up() {
     --volume "$own:/home/adam")
 
   local host
-  host="$(docker run --rm --runtime "$runtime" --user 1000:1000 "${mounts[@]}" --env "ADAM_HOME=$home" \
+  host="$(docker run --rm --runtime "$runtime" --user 1000:1000 "${mounts[@]}" \
+    ${instead[@]+"${instead[@]}"} --env "ADAM_HOME=$home" \
     --entrypoint bash "$loop_image" -c "$loop_check" "$daemon_host")" \
     || die "the loop's container cannot start like this; see above."
   is_host_name "$host" || die "$home/adam.toml says [daemon] host = \"$host\". In a cell the loop reaches the tools by the daemon's name on the cell's network, so it must be a host name, such as \"daemon\". A home made with \`$0 adam --cell $cell init --contained\` has it; in another, set under [daemon]:
@@ -448,23 +564,9 @@ cmd_up() {
 
   # The daemon's side, checked by Adam itself in the daemon's image: what in
   # adam.toml cannot work in that container, and where the desk is published.
-  # The check gets the variables and mounts of the cell's own options, since
-  # a display or a browser they name is what it has to measure by, and none
-  # of the others, which are for a container that stays.
   local daemon_mounts=(--volume "$home:$home" --volume "$state:$state_inside")
-  local seen=() word takes=0
-  for word in ${extra[@]+"${extra[@]}"}; do
-    if [ "$takes" = 1 ]; then seen+=("$word"); takes=0; continue; fi
-    case "$word" in
-      --env|-e|--env-file|--volume|-v|--mount) seen+=("$word"); takes=1 ;;
-      --env=*|--env-file=*|--volume=*|--mount=*) seen+=("$word") ;;
-    esac
-  done
   local facts tools desk
-  facts="$(docker run --rm ${on_platform[@]+"${on_platform[@]}"} --user 1000:1000 "${daemon_mounts[@]}" \
-    ${seen[@]+"${seen[@]}"} \
-    --entrypoint python -- "$daemon_image" /opt/adam-daemon/preflight.py "$home" "$state_inside")" \
-    || die "$home/adam.toml does not fit the daemon's container; see above."
+  facts="$(preflight "$home" "${daemon_mounts[@]}" ${instead[@]+"${instead[@]}"})"
   read -r tools desk <<EOF
 $facts
 EOF
@@ -492,15 +594,13 @@ EOF
   fi
 
   local daemon_run=(docker run --detach --restart unless-stopped
-    ${on_platform[@]+"${on_platform[@]}"}
+    --label "adam.folder=$cell"
+    "${daemon_options[@]}"
     # A host name that stays: the browser ties a profile's lock to it, and
     # takes a lock left by a container that was killed for another machine's.
     --name "$name-daemon" --hostname "$name-daemon"
     # Time for the daemon to quit its browsers, so that their profiles are written out.
     --stop-timeout 60
-    --ulimit nofile=65536:65536 --shm-size 2g
-    --security-opt "seccomp=$seccomp"
-    --user 1000:1000
     ${cpus[@]+"${cpus[@]}"}
     "${daemon_mounts[@]}"
     # Reached by name, by the containers on the cell's network only: the tools
@@ -515,6 +615,7 @@ EOF
     "$daemon_image" adam serve --home "$home" --listen 0.0.0.0)
 
   local run=(docker run --detach --restart unless-stopped
+    --label "adam.folder=$cell"
     --name "$name-loop" --hostname "$name-loop"
     # Time for a streamed loop's supervisor to end its loop in order.
     --stop-timeout 20
@@ -617,7 +718,9 @@ cmd_down() {
 
 case "${1:-}" in
   build) shift; cmd_build ${@+"$@"} ;;
+  built) shift; cmd_built ${@+"$@"} ;;
   adam) shift; cmd_adam ${@+"$@"} ;;
+  check) shift; cmd_check ${@+"$@"} ;;
   up) shift; cmd_up ${@+"$@"} ;;
   attach) shift; cmd_attach ${@+"$@"} ;;
   links) shift; cmd_links ${@+"$@"} ;;

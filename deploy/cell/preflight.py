@@ -1,6 +1,6 @@
 """Check an agent home against the daemon's container it is about to run in.
 
-`cell.sh up` runs this inside the daemon's image, without the display:
+`cell.sh up` and `cell.sh check` run this inside the daemon's image, without the display:
 
     python preflight.py HOME STATE
 
@@ -49,6 +49,11 @@ def problems(
     """
     browser = config.browser
     found: list[str] = []
+    if not config.shell.network:
+        found.append(
+            "[shell] network must be true in a cell: the loop needs the network to reach "
+            "its model and the daemon."
+        )
     if browser.executable is not None:
         if not os.access(browser.executable, os.X_OK):
             found.append(
