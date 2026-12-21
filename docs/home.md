@@ -1,194 +1,104 @@
-# The agent's home
+# Agent files and configuration
 
-The home is one folder: what the agent is told, what it remembers, and what
-it works on. What the daemon keeps of its own (browser profiles, vault,
-proxies, the record of requests) lies outside it, in `~/.adam`.
+`adam create one` prints the path to **your** `adam.toml`. Its parent is
+the agent folder, called `DIR` below. Run `adam doctor` to see the folder
+that holds all your agents.
 
-## What `adam init` writes
+| Host user | Default folder for `one` |
+|---|---|
+| Regular user | `~/.local/share/adam/agents/one` |
+| Root | `/srv/agents/one` |
+
+Set `ADAM_AGENTS_DIR` to use another parent for all commands. Keep it
+outside `/root` and temporary directories. Choose a unique name of 1–42
+lowercase letters, digits or internal hyphens.
+
+## Where to make changes
+
+| Path inside DIR | Purpose |
+|---|---|
+| `adam.toml` | Edit the loop, browser, desk and manager settings here. |
+| `home/AGENTS.md` | Edit the agent's role, responsibilities and constraints. |
+| `home/adam.toml` | Adam generates this copy for the agent. Edits are overwritten. |
+| `home/wiki/` | Read `index.md` for topics and `log.md` for recent progress. |
+| `home/workspace/` | The agent's working directory, including browser downloads in `downloads/`. |
+| `state/` | Private browser profiles, vault, proxy pool and request records. |
+| `loop/` | The loop user's files, including its sign-in and manager history. |
+
+Keep secrets out of both TOML files, instructions and working files.
+Use the [vault](vault.md). The loop can write to the wiki, workspace and
+its own user folder. See the [security model](security.md) before sharing
+files or granting access.
+
+Apply edits with `adam restart one`. This opens a new conversation.
+Attach and ask the agent to read the wiki and resume. If you have not
+started it yet, use `adam start one` instead.
+
+## Choose a role
+
+The shipped instructions describe an agent running a web business. Replace
+the opening role paragraph in **`DIR/home/AGENTS.md`** with your project
+brief. Keep the sections on tools, memory and handling secrets. For work
+with customers, state which messages the agent can send, which changes it
+can deploy and what needs your review. Use account permissions to enforce
+those limits.
+
+### Research
+
+For a long math investigation, prepare a separate agent before signing in.
 
 ```bash
-adam init ~/agents/one                                            # your own machine
-deploy/cell/cell.sh adam --cell /srv/agents/one init --contained  # a cell: /srv/agents/one/home
+adam create research --loop codex --no-start
 ```
 
+In its `home/AGENTS.md`, replace the opening paragraph with instructions
+like these.
+
+> You are investigating a mathematical question. Keep definitions, lemmas
+> and counterexamples in the wiki. Save reproducible searches in the
+> workspace. Mark each claim as proved, disproved or open. Before a break,
+> log the strongest result, the failed approaches and the next test.
+
+The [manager](manager.md) also has business-specific instructions. To keep
+the wake-up reminder while skipping its assignments, edit the existing
+`[manager]` table in the **top-level** `adam.toml`.
+
+```toml
+[manager]
+enabled = true
+max_assignments_per_day = 0
 ```
-~/agents/one/
-├── AGENTS.md     the agent's instructions   read-only to the agent
-├── adam.toml     the settings               read-only to the agent
-├── wiki/         its memory                 writable
-│   ├── index.md
-│   ├── log.md
-│   └── raw/
-└── workspace/    its working folder         writable
+
+```bash
+adam start research
+adam attach research
 ```
 
-Without a folder, `init` uses the current one. It creates what is missing and
-never changes a file that exists; where nothing is missing it says so. A
-newer Adam therefore does not reach the instructions of an older home: `init`
-into an empty folder and compare.
+Sign in and give it a question, a compute budget and a stopping condition.
+For example, ask it to find a triangle-free graph requiring four colors,
+verify the coloring bound independently and stop after two hours with a
+report of the remaining proof obligations. The time budget in your prompt
+is advisory. Monitor usage and run `adam stop research` to stop further
+work, including scheduled turns.
 
-`--contained` is the only flag. It writes a home for a cell: `[daemon] host`
-is `daemon`, the name the loop reaches the tools under on the cell's private
-network, with `allow_remote = true`, and three passages of `AGENTS.md`
-describe the container the shell runs in.
+## Settings reference
 
-### AGENTS.md
+Edit existing tables in place. Keep the required `[agent]` keys `loop` and
+`browser`, and the generated `[daemon]` values. Unknown keys fail validation.
+Settings outside `[agent]` reach the agent in its generated copy.
 
-The agent's instructions. They tell it that it runs a business on the web
-for the person who operates it; that it may write only `wiki/` and
-`workspace/` (in a cell also its `~`), and never a password, card number,
-API key or code into either; how to keep the wiki; how to use the browser, the vault's
-accounts, tabs and profiles; what its shell reaches; what the manager is; and
-when to ask for a person. Where its rules get in its way, it writes the
-change it wants to `wiki/proposals.md` for you.
-
-Edit it as you like: what the business is, who you are, what the agent must
-not do. Each loop reads it when it starts a session. Claude Code starts in
-`workspace/` and reads `AGENTS.md` from the folder above. Codex is given
-`adam.toml` as the mark of its project root, so that it reads the same file.
-`adam run` refuses to start where the home has a file the loop would read
-instead: `CLAUDE.md` for Claude Code, `AGENTS.override.md` for Codex. It looks
-in the home only.
-
-A change reaches the agent when the loop starts again: end it and `adam run`;
-in a cell, end the loop in its terminal and type `adam-loop`, or `down` and
-`up`. A loop on its terminal starts a new conversation then; a streamed one
-goes on with its last ([programs.md](programs.md)). The manager reads the file
-at every question, so it sees a change at once.
-
-## The wiki
-
-The agent starts every session knowing nothing of the earlier ones. The wiki
-is its only memory, and its instructions lay it out so:
-
-| Path | What |
+| Table | Settings and defaults |
 |---|---|
-| `index.md` | every page, one line each, under Entities, Topics, Playbooks, Sources |
-| `log.md` | append-only; each entry starts `## [YYYY-MM-DD] kind \| Title`, kind one of `ingest`, `task`, `query`, `lint`, `decision` |
-| `raw/` | sources exactly as captured, never edited |
-| `sources/` | one summary page per item in `raw/` |
-| `entities/` | people, companies, accounts, communities, products |
-| `topics/` | concepts, markets, strategies, running analyses |
-| `playbooks/` | how a site or workflow works: steps, selectors, pitfalls |
+| `[agent]` | `loop = "claude"` or `"codex"`, `browser = "chromium"` or a [bundle or image](browser.md). Optional `seccomp` is an absolute host path outside the agents directory. |
+| `[daemon]` | Keep `host = "daemon"`, `allow_remote = true` and port `8765` on the private container network. |
+| `[browser]` | `profile = "default"`, `headless = false`, `window_size = [1280, 800]`, `human_speed = 1.0`, `allow_evaluate = true`. Optional `timezone`, `locale` and unauthenticated `proxy`. Adam sets `executable` and `profiles_dir` for managed agents. |
+| `[browser]` limits | `max_tabs = 8` per profile, `max_profiles = 10`, `max_running_profiles = 3`. |
+| `[handoff]` | [Desk](person.md) on `127.0.0.1`, first free port from 8766 on creation (8766 if removed), `timeout_minutes = 15`, `watch = false`. Optional `base_url` and `notify`. |
+| `[manager]` | [Wake-ups and assignments](manager.md) with pacing, goal, model and timeout. |
+| `[vault]` | `file = "~/.adam/vault.json"`, `agent_writes = true`, `max_agent_accounts = 100`, `max_agent_secrets = 500`. |
+| `[proxies]` | `file = "~/.adam/proxies.json"`. |
+| `[shell]` | `network = true` is required in Docker. Browser proxies do not cover the shell. |
 
-`init` writes `index.md`, `log.md` with a first entry, and `raw/`; the agent
-makes the rest when it needs it. Pages link to each other with relative
-links, and each has at least one link to it.
-
-Before a task the agent reads the index, the pages that bear on it, the last
-twenty log headings, and the playbook of any site it works on. A source worth
-keeping goes into `raw/`, with a summary in `sources/`. Before it stops, it
-files what it learned: facts in entity and topic pages, how it got something
-done in a playbook; then the index and a log entry. When nothing else
-is open, the manager may have the agent write `bets.md`: a change it makes
-and the date it will check it ([manager.md](manager.md)).
-
-It is plain Markdown. Read and edit it in any editor; what you write there is
-what the agent knows in its next session.
-
-Keep secrets out of it. The instructions forbid the agent to put passwords,
-card numbers, API keys, verification codes, or credentials a person used into
-the wiki or the workspace; a key a page shows once goes into the vault. The
-same holds for you: the agent reads the whole home, so does the manager on
-Claude Code, and on Codex parts of the wiki go to the model with every
-question of the manager's. Accounts belong in the vault ([vault.md](vault.md)).
-The one exception is an SSH key the agent makes for its own shell: it stays
-in `workspace/ssh/`, in a cell in `~/.ssh/`.
-
-## The workspace
-
-`workspace/` is the loop's working directory: drafts, downloads, scripts,
-exports, organised as the agent chooses. The daemon writes there in two
-cases. Files the browser downloads land in `workspace/downloads/` (refused
-where that folder is a symbolic link). Screenshots are saved, as PNG files,
-only in the folder a `browser_run` call names in `save_files_to`; otherwise
-the agent sees them and nothing is kept.
-
-On your own machine the shell has the programs installed there and can
-install only into the workspace. In a cell it has the loop's image: Debian 13
-with git, curl, wget, ssh, rsync, jq, ripgrep, tmux, a compiler, Python 3,
-Node.js 24, uv, and `adam`. It is not root, and its `~` keeps what it installs
-for itself from one session to the next.
-
-## What the agent can read and write
-
-**On your own machine** (Claude Code only), `adam run` passes the limits on
-the command line, not in files in the home that the agent could try to
-change:
-
-- File tools, in permission mode `dontAsk`: reading under the home, editing
-  under `wiki/` and `workspace/`, the shell, and Adam's tools. Everything
-  else is refused without a question.
-- Shell, in Claude Code's sandbox; no command runs unsandboxed. It writes only
-  `workspace/` and `wiki/`. Of your home folder it reads only the agent home;
-  files outside your home folder, such as the system's, stay readable.
-- `[shell] network = true` lets shell commands reach every host, under the
-  machine's own address; `false`, none. The browser reaches every site
-  either way.
-- Only Adam's MCP server loads, not the servers of your own Claude Code
-  configuration.
-
-`adam.toml` refuses to put the vault, profiles, proxies or manager's folder
-inside the home. Codex does not run here: Adam cannot yet hold it to these
-limits.
-
-**In a cell** the loop's container holds the limits, and the loop runs with
-none of its own and never asks. The home is mounted read-only with `wiki/` and
-`workspace/` writable on top; the daemon's state is not mounted. The cell's
-`loop/` folder is the agent's `~`, and the agent reads and writes all of it:
-the loop's sign-in, its history, the wake-ups, the manager's record. Both
-containers write `workspace/`, as uid 1000. `adam run --contained` refuses to
-start where the home, `AGENTS.md` or `adam.toml` can be written, `wiki/` or
-`workspace/` cannot, the daemon's state can be seen, or `[shell] network` is
-false. More in [cells.md](cells.md) and [security.md](security.md).
-
-## adam.toml
-
-No secrets here: the agent can read it. A table or key Adam does not know is
-refused, by name. A relative path for one of the four that hold state is
-read from the agent home, and must still lie outside it.
-
-| Key | Default | Meaning |
-|---|---|---|
-| **`[daemon]`** | | |
-| `host`, `port` | `127.0.0.1`, `8765`; host `daemon` in a cell | where the tools listen; they ask for no password |
-| `allow_remote` | `false`; `true` in a cell | needed for a host other machines reach |
-| **`[browser]`** | | [browser.md](browser.md) |
-| `executable` | `ADAM_CHROME`, else an installed Chrome or Chromium | the browser |
-| `profile` | `default` | the profile used unless the agent names one |
-| `profiles_dir` | `~/.adam/profiles` | profile folders |
-| `headless` | `false` | `true`: no window, and sites see `HeadlessChrome` |
-| `proxy` | none | one proxy for all profiles while the pool is empty |
-| `timezone`, `locale` | this machine's | what the browser reports and asks for |
-| `window_size` | `[1280, 800]` | pixels |
-| `human_speed` | `1.0` | pace of pointer and typing; `0` fastest |
-| `allow_evaluate` | `true` | the agent may run JavaScript in pages |
-| `max_tabs` | `8` | open tabs per profile |
-| `max_profiles`, `max_running_profiles` | `10`, `3` | profiles that may exist, and run at once |
-| **`[handoff]`** | | [person.md](person.md) |
-| `host`, `port` | `127.0.0.1`, `8766` | where the desk listens |
-| `base_url` | `http://host:port` | what links for a person start with |
-| `timeout_minutes` | `15` | how long a request stays open |
-| `notify` | empty | command run for each request |
-| `watch` | `false` | view-only watch on the desk |
-| **`[vault]`** | | [vault.md](vault.md) |
-| `file` | `~/.adam/vault.json` | the vault |
-| `agent_writes` | `true` | the agent may add accounts and generated secrets |
-| `max_agent_accounts`, `max_agent_secrets` | `100`, `500` | |
-| **`[proxies]`** `file` | `~/.adam/proxies.json` | the pool of proxies |
-| **`[shell]`** `network` | `true` | shell commands reach other machines; must stay `true` in a cell |
-| **`[manager]`** | | [manager.md](manager.md) |
-| `enabled` | `true` | the gate at each stop |
-| `goal` | empty | what the business is judged on |
-| `model` | the loop's default | the manager's model |
-| `every_minutes` | `120` | the manager is asked at most this often |
-| `max_assignments_per_day` | `6` | per UTC day |
-| `timeout_minutes` | `10` | for one question |
-| `folder` | `~/.adam/manager` | the record of decisions, the kept sign-in |
-
-A change to `[daemon]`, `[browser]`, `[handoff]`, `[vault]` or `[proxies]`
-takes effect when the daemon starts again (`Ctrl+C` and `adam serve`; in a
-cell `down` and `up`); to `[daemon]` also, and to `[shell]`, when `adam run`
-starts again, since the loop is given the tools' address then. The gate
-reads `[manager]` at every stop, so most of it counts from the next stop
-([manager.md](manager.md) says what needs a new start).
+In daemon settings, `~/.adam` points to `DIR/state` on the host. Keep
+the vault and proxies there. The manager runs in the other container,
+where `~/.adam` points to `DIR/loop/.adam`.
