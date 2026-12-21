@@ -80,6 +80,10 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(self.problems(), [])
         self.assertEqual(self.problems("window_size = [1920, 1080]\n"), [])
 
+    def test_a_shell_that_cannot_reach_the_daemon_is_refused(self) -> None:
+        (problem,) = self.problems(tables=ON_NETWORK + "[shell]\nnetwork = false\n")
+        self.assertIn("[shell] network must be true", problem)
+
     def test_a_browser_the_image_does_not_have_is_refused(self) -> None:
         (problem,) = self.problems('executable = "/opt/none/browser"\n')
         self.assertIn("[browser] executable", problem)
@@ -223,7 +227,11 @@ class PreflightTest(unittest.TestCase):
 _DOCKER = """#!/bin/sh
 { echo "== docker"; for word in "$@"; do echo "$word"; done; } >> "$DOCKER_CALLS"
 case "$1" in
-  image) case "$*" in *Architecture*) echo "${IMAGE_PLATFORM-linux/arm64}" ;; esac ;;
+  image)
+    for image in "$@"; do
+      [ "$image" != "${MISSING_IMAGE-}" ] || exit 1
+    done
+    case "$*" in *Architecture*) echo "${IMAGE_PLATFORM-linux/arm64}" ;; esac ;;
   container)
     [ -n "${CONTAINER_RUNNING-}" ] || exit 1
     case "$*" in *Running*) echo "$CONTAINER_RUNNING" ;; esac ;;
@@ -242,7 +250,8 @@ case "$1" in
   run)
     case "$*" in
       *--detach*) ;;
-      *preflight.py*) echo "${PREFLIGHT-daemon 127.0.0.1:8766}" ;;
+      *preflight.py*) echo "${PREFLIGHT-daemon 127.0.0.1:8766}"; exit "${PREFLIGHT_STATUS-0}" ;;
+      *"adam check"*) echo '{"completed": true, "title": "ok"}'; exit "${CHECK_STATUS-0}" ;;
       *) echo daemon ;;
     esac ;;
   build) ;;
@@ -282,7 +291,10 @@ class _WithDocker(unittest.TestCase):
         kept = {
             key: value
             for key, value in os.environ.items()
-            if key not in ("ADAM_BASE_IMAGE", "ADAM_DAEMON_PLATFORM", "ADAM_IMAGE", "ADAM_LOOP_IMAGE")
+            if key not in (
+                "ADAM_BASE_IMAGE", "ADAM_DAEMON_PLATFORM", "ADAM_IMAGE", "ADAM_LOOP_IMAGE",
+                "ADAM_BROWSER_EXECUTABLE", "CHECK_STATUS", "PREFLIGHT_STATUS", "MISSING_IMAGE",
+            )
         }
         self.env = kept | {
             "PATH": f"{bin_folder}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -301,6 +313,104 @@ class _WithDocker(unittest.TestCase):
     def docker(self, *start: str) -> list[list[str]]:
         """The calls of Docker that began with these words."""
         return [call for call in _calls(self.calls) if tuple(call[: len(start)]) == start]
+
+
+@unittest.skipUnless(shutil.which("bash"), "cell.sh needs bash")
+class CellCheckTest(_WithDocker):
+    def test_check_runs_the_image_entrypoint_with_only_the_settings_and_no_network(self) -> None:
+        (self.cell / "daemon-image").write_text("browser:7\n")
+        (self.cell / "daemon-options").write_text("--env\nADAM_SCREEN=1920x1080x24\n--memory=2g\n")
+        other = self.folder / "other.json"
+        other.write_text("{}")
+        result = self.cell_sh(
+            "check", "--cell", str(self.cell), "--seccomp", str(other),
+            ADAM_IMAGE="other:1", IMAGE_PLATFORM="linux/amd64",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"completed": True, "title": "ok"})
+        settings, run = self.docker("run")
+        home = self.cell / "home"
+        self.assertIn("/opt/adam-daemon/preflight.py", settings)
+        self.assertEqual(settings[settings.index("--network") + 1], "none")
+        self.assertIn("ADAM_SCREEN=1920x1080x24", settings)
+        self.assertNotIn("--memory=2g", settings)
+        for folder in ("/home/adam/.adam", home / "wiki", home / "workspace"):
+            self.assertIn(f"{folder}:uid=1000,gid=1000,mode=0700", settings)
+        self.assertEqual(run[-7:-1], ["--", "browser:7", "adam", "check", "--home", str(home)])
+        self.assertTrue(run[-1].startswith("data:text/html,"))
+        for flag, value in (
+            ("--platform", "linux/amd64"), ("--security-opt", f"seccomp={other}"),
+            ("--env", "ADAM_SCREEN=1920x1080x24"), ("--shm-size", "2g"),
+            ("--network", "none"), ("--user", "1000:1000"),
+        ):
+            self.assertEqual(run[run.index(flag) + 1], value)
+        self.assertIn("--rm", run)
+        self.assertIn("--memory=2g", run)
+        self.assertNotIn("--entrypoint", run)
+        self.assertNotIn("--publish", run)
+        for call in (settings, run):
+            self.assertNotIn("--mount", call)
+            volumes = [call[i + 1] for i, flag in enumerate(call) if flag == "--volume"]
+            self.assertEqual(volumes, [f"{home}/adam.toml:{home}/adam.toml:ro"])
+        self.assertFalse((self.cell / "state").exists())
+        self.assertFalse((self.cell / "loop").exists())
+
+    def test_invalid_settings_stop_the_check_before_starting_the_browser(self) -> None:
+        result = self.cell_sh("check", "--cell", str(self.cell), PREFLIGHT_STATUS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not fit", result.stderr)
+        self.assertEqual(result.stdout, "")
+        (settings,) = self.docker("run")
+        self.assertIn("/opt/adam-daemon/preflight.py", settings)
+
+    def test_check_needs_both_images(self) -> None:
+        result = self.cell_sh(
+            "check", "--cell", str(self.cell), ADAM_LOOP_IMAGE="loop:1", MISSING_IMAGE="loop:1",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no image loop:1", result.stderr)
+        self.assertEqual(self.docker("run"), [])
+
+    def test_a_failed_check_fails_the_command(self) -> None:
+        result = self.cell_sh("check", "--cell", str(self.cell), CHECK_STATUS="9")
+        self.assertEqual(result.returncode, 9)
+
+    def test_a_bundle_reaches_the_check_preflight_and_daemon_but_never_the_loop(self) -> None:
+        folder = self.folder / "linux browser"
+        folder.mkdir()
+        executable = folder / "chrome $HOME"
+        executable.touch(mode=0o755)
+        for command in ("check", "up"):
+            result = self.cell_sh(
+                command, "--cell", str(self.cell), ADAM_BROWSER_EXECUTABLE=str(executable),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        settings, smoke, loop_check, preflight, daemon, loop = self.docker("run")
+        for run in (settings, smoke, preflight, daemon):
+            self.assertIn(f"{folder}:/opt/adam-browser-bundle:ro", run)
+            self.assertIn("ADAM_CHROME=/opt/adam-browser-bundle/chrome $HOME", run)
+        for run in (loop_check, loop):
+            self.assertNotIn(str(folder), " ".join(run))
+            self.assertNotIn("ADAM_CHROME", " ".join(run))
+
+    def test_a_bad_bundle_is_refused_before_any_container_runs(self) -> None:
+        bad = self.folder / "bad:source"
+        bad.mkdir()
+        (bad / "chrome").touch(mode=0o755)
+        link = self.folder / "browser"
+        link.symlink_to(self.folder / "bin" / "docker")
+        unsafe = self.cell / "home" / "workspace" / "browser"
+        unsafe.touch(mode=0o755)
+        for exe in (
+            "relative", self.folder / "missing", self.cell / "home" / "adam.toml",
+            self.folder / "bin", bad / "chrome", link, unsafe,
+        ):
+            with self.subTest(exe=exe):
+                result = self.cell_sh(
+                    "check", "--cell", str(self.cell), ADAM_BROWSER_EXECUTABLE=str(exe),
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.docker("run"), [])
 
 
 @unittest.skipUnless(shutil.which("bash"), "cell.sh needs bash")
@@ -548,6 +658,15 @@ class CellDownTest(unittest.TestCase):
 class CellBuildTest(_WithDocker):
     def builds(self) -> list[list[str]]:
         return self.docker("build")
+
+    def test_built_checks_both_selected_images_without_building_them(self) -> None:
+        for missing in ("daemon:2", "loop:3", "unrelated:4"):
+            result = self.cell_sh(
+                "built", ADAM_IMAGE="daemon:2", ADAM_LOOP_IMAGE="loop:3", MISSING_IMAGE=missing,
+            )
+            self.assertEqual(result.returncode == 0, missing == "unrelated:4")
+            self.assertEqual(result.stdout, "")
+        self.assertEqual(self.builds(), [])
 
     def test_both_images_are_built_every_time(self) -> None:
         result = self.cell_sh("build")
