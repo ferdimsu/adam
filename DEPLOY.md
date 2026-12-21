@@ -25,9 +25,12 @@ and follow the Docker Engine instructions for
 [Debian](https://docs.docker.com/engine/install/debian/).
 The installer checks Python and Docker and leaves system packages alone.
 
-On Linux, containers write as uid 1000. Use a host account with that uid
-or run as root for the default folder permissions. See [container mounts](docs/cells.md#what-runs-where)
-if you use a different account.
+**On Linux, work as root or as the user with uid 1000.** The containers
+write as uid 1000, and `id -u` prints yours. From an account with any other
+uid, use `sudo` for `./install.sh` and every `adam` command. Your agents
+then live in `/srv/agents`. Changing a folder's owner by hand isn't enough,
+because the host command writes there too. Docker Desktop on a Mac has no
+such requirement.
 
 ## 2. Install once
 

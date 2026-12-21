@@ -41,6 +41,11 @@ its home settings directly.
 Run from the checkout. Use a dedicated folder and a unique name. In these
 examples `manual` is separate from agents managed by the host CLI.
 
+The examples assume **root on a Linux server**. As a regular user (uid 1000
+on Linux, any user on a Mac), choose a folder in your home folder instead,
+such as `dir="$HOME/adam-cells/manual"`, and use it wherever these guides
+say `/srv/agents/manual`.
+
 ```bash
 cell=deploy/cell/cell.sh
 dir=/srv/agents/manual

@@ -10,7 +10,9 @@ supports terminal sessions only.
 
 Use the `manual` example in the container guide. Attach, sign in to
 Claude Code once, then detach. When ready to end the terminal session,
-restart that cell from the checkout with `--stream` after `--`.
+restart that cell from the checkout with `--stream` after `--`. If you
+aren't root, replace `/srv/agents/manual` on this page with the
+[folder you chose](cells.md#manual-deployments).
 
 ```bash
 deploy/cell/cell.sh down --name manual

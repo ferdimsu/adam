@@ -1,20 +1,42 @@
 # Adam
 
-**Run Claude Code or Codex around the clock on your own server.**
+**Give Claude Code or Codex a business to run.**
 
-Adam is an open-source setup for long-running agents. Give yours a
-workspace for code and files, a wiki for what it learns and a browser
-that keeps its logins. It can schedule its next turn or hand you a
-browser tab when it needs help.
+Adam gives your agent what an employee gets: a computer, a browser that
+stays signed in, accounts, a card, a memory and someone to ask. It can find
+out what customers want, build it, ship it and schedule its own return.
 
-You use the unmodified Claude Code or Codex terminal and your own model
-account. Adam runs on Docker. You can read the agent's notes, change its
-instructions and choose which accounts it may use.
+You keep the unmodified Claude Code or Codex, your own model account and
+your own server. You decide which accounts the agent may use and what
+needs your approval.
+
+## Why an agent needs an office
+
+Coding agents already write and deploy software. To run a business, they
+also need a place to work from. Adam is that office.
+
+- **A computer.** A Linux container with a shell, Git, Python and Node.js,
+  where the agent builds software and keeps its files.
+- **A browser.** A real Chromium window whose logins last across restarts.
+  You can bring your own build and proxies.
+- **A vault and a card.** The agent names a secret and Adam types it, only
+  on the sites you allow. The limit on the card is the one you set with
+  its issuer.
+- **A memory.** A wiki in plain Markdown about the business, its customers
+  and how each site works. You can read and edit it too.
+- **A manager.** When the agent wants to stop, a second run of the model
+  can hand it the next piece of work, so a broad goal doesn't stall.
+- **Someone to ask.** For a login check or a decision that is yours, the
+  agent sends you a link to the browser tab it is working in.
+
+Adam adds these around the agent and leaves its own loop alone. When Claude
+Code or Codex gets better, so does your agent.
 
 ## Start an agent
 
-On a Linux host or a Mac with Git, Python 3.11+ and Docker running,
-use the same host account throughout.
+You need a Linux host or a Mac with Git, Python 3.11+ and Docker running.
+On Linux, work as root or as the user with uid 1000 (`id -u` prints it).
+Use the same host account throughout.
 
 ```bash
 git clone https://github.com/ferdimsu/adam
@@ -43,11 +65,18 @@ and scripted installation. You can also ask a coding agent to follow it.
 
 ## Give it work
 
-**Run a business.** Start with a task you can check before granting more access.
+**Run a business.** Say what the business is, what counts as success and
+where the agent has to stop and ask.
 
-> Review the last week of support requests. Group them by problem, reproduce
-> the most common one and draft a fix. Save the evidence in the wiki. Leave
-> replies and deployment to me.
+> You run our product from today. Read what customers ask for, pick the
+> change that matters most, build it and deploy it to staging. Tell me what
+> you chose and why. Then keep going: check whether each change worked and
+> decide what comes next. Ask me before you change prices, spend money or
+> deploy to production.
+
+Start with narrow access and widen it as you learn to trust the work. The
+default instructions and the manager are written for this job. With other
+instructions, the same setup suits other long-running work.
 
 **Investigate a math problem.** Use the [research setup](docs/home.md#research)
 to replace the default business instructions and keep scheduled wake-ups.
