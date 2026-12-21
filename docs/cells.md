@@ -133,6 +133,7 @@ Options of `up`:
 | `--runtime RUNTIME` | the loop's container's runtime (default: `runsc` where Docker has it) |
 | `--dns LIST` | the resolvers the loop's container asks under gVisor |
 | `--dry-run` | check everything, then print the commands instead of running them |
+| `--settings FILE` | with `--dry-run`: check FILE in place of `DIR/home/adam.toml`, also while the cell runs |
 
 `--dry-run` runs the checks, which start throwaway containers, and makes
 `DIR/state` and `DIR/loop` where they are missing, because those checks

@@ -208,7 +208,10 @@ daemon's container only. Empty lines and lines starting with `#` are
 skipped. Nothing is quoted: a line is one word, spaces and all. They come
 last, so of an option given twice, such as `--memory`, Docker takes the
 last. `up` gives its check of the home the variables and mounts among them,
-so that a display or browser they name is what it checks against.
+so that a display or browser they name is what it checks against. `check`
+starts the browser with all of them but those about the network, a name, a
+restart or running in the background, which its throwaway container cannot
+take.
 
 ```
 # A bound on memory for the daemon's container, browser and all.

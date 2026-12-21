@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,16 +17,21 @@ case "$1" in
   adam)
     case "$4" in
       init)
+        cat > /dev/null
+        [ -z "${INIT_STATUS:-}" ] || exit "$INIT_STATUS"
         mkdir -p "$3/home/wiki" "$3/home/workspace" "$3/state"
         printf '[handoff]\\nport = 8766\\n' > "$3/home/adam.toml" ;;
-      proxy|account) cat > "$CALLS.stdin"; exit "${INPUT_STATUS:-0}" ;;
+      proxy|account)
+        [ -f "$3/home/adam.toml" ] || exit 1
+        cat > "$CALLS.stdin"; exit "${INPUT_STATUS:-0}" ;;
     esac ;;
   check)
     if [ -n "${CHECK_OUTPUT:-}" ]; then echo "$CHECK_OUTPUT"
     else echo '{"completed":true,"title":"ok"}'; fi
     exit "${CHECK_STATUS:-0}" ;;
   up)
-    echo "$5-loop running $3" > "$CALLS.ps"
+    case "$*" in *--dry-run*) exit "${REHEARSAL_STATUS:-0}" ;; esac
+    printf '%s running %s\\n' "$5-daemon" "$3" "$5-loop" "$3" > "$CALLS.ps"
     echo "${ADAM_BROWSER_EXECUTABLE:-}" > "$CALLS.browser" ;;
   down) : > "$CALLS.ps" ;;
 esac
@@ -121,6 +127,50 @@ esac
             self.adam("restart", "one", fails=True)
         self.assertNotIn("down --name", self.calls.read_text())
 
+    def test_a_start_that_would_fail_does_not_stop_a_running_agent(self) -> None:
+        self.adam("create", "one")
+        home = (self.agent / "home/adam.toml").read_bytes()
+        self.env["REHEARSAL_STATUS"] = "1"
+        for command in ("restart", "update"):
+            self.adam(command, "one", fails=True)
+        del self.env["REHEARSAL_STATUS"]
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = other.getsockname()[1]
+            text = self.config.read_text()
+            old = tomllib.loads(text)["handoff"]["port"]
+            self.config.write_text(text.replace(f"port = {old}", f"port = {port}"))
+            self.assertIn(f"127.0.0.1:{port}", self.adam("restart", "one", fails=True))
+        self.assertNotIn("down --name", self.calls.read_text())
+        self.assertEqual((self.agent / "home/adam.toml").read_bytes(), home)
+        self.adam("restart", "one")
+        calls = self.calls.read_text().splitlines()
+        rehearsal = max(i for i, call in enumerate(calls) if "--dry-run --settings" in call)
+        self.assertLess(rehearsal, calls.index("down --name one"))
+
+    def test_a_running_agent_keeps_its_own_desk_port(self) -> None:
+        with socket.socket() as desk:
+            desk.bind(("127.0.0.1", 0))
+            port = desk.getsockname()[1]
+        self.adam("create", "one", "--port", str(port))
+        with socket.socket() as desk:
+            desk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            desk.bind(("127.0.0.1", port))
+            desk.listen()
+            self.adam("restart", "one")
+
+    def test_status_shows_the_agents_after_one_that_fails(self) -> None:
+        self.adam("create", "one", "--no-start")
+        self.adam("create", "two", "--no-start")
+        docker = self.calls.parent / "docker"
+        docker.write_text("""#!/bin/sh
+case "$*" in *"/one-"*) echo "one-loop running /another/folder" ;; esac
+""")
+        output = self.adam("status", fails=True)
+        self.assertIn("Another installation owns one-loop", output)
+        self.assertIn("two   loop: stopped   daemon: stopped", output)
+
     def test_rejects_agent_written_bundles_and_options_before_check(self) -> None:
         self.adam("create", "one")
         self.calls.write_text("")
@@ -179,6 +229,20 @@ esac
         self.adam("proxy", "add", "one", stdin=proxies.read_text())
         self.adam("start", "one")
         self.assertIn("up --cell", self.calls.read_text())
+
+    def test_a_create_that_stopped_half_way_can_be_finished(self) -> None:
+        proxies = self.calls.parent / "proxies"
+        proxies.write_text("http://user:example-secret@host:80\n")
+        self.env["INIT_STATUS"] = "1"
+        self.adam("create", "one", "--proxies", str(proxies), fails=True)
+        self.assertEqual(self.agent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual([path.name for path in self.agent.parent.iterdir()], ["one"])
+        del self.env["INIT_STATUS"]
+        self.assertIn("adam proxy add one", self.adam("start", "one", fails=True))
+        self.adam("proxy", "add", "one", stdin=proxies.read_text())
+        # Creating the home first did not take the proxies from the input.
+        self.assertEqual(self.calls.with_suffix(".stdin").read_text(), proxies.read_text())
+        self.adam("start", "one")
 
     def test_ports_are_reserved_even_for_agents_that_have_not_started(self) -> None:
         self.adam("create", "one", "--no-start")

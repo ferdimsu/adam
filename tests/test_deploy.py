@@ -355,6 +355,23 @@ class CellCheckTest(_WithDocker):
         self.assertFalse((self.cell / "state").exists())
         self.assertFalse((self.cell / "loop").exists())
 
+    def test_the_check_leaves_out_options_a_throwaway_container_cannot_take(self) -> None:
+        (self.cell / "daemon-options").write_text("\n".join((
+            "--restart", "always", "--restart=always", "--network", "bridge", "--name=other",
+            "-p", "127.0.0.1:9000:9000", "-p9001:9001", "--detach", "-d",
+            "--cap-add", "SYS_ADMIN", "--shm-size=4g", "--env", "PLACE=a b",
+        )))
+        result = self.cell_sh("check", "--cell", str(self.cell))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, run = self.docker("run")
+        end = run.index("--")
+        self.assertEqual(
+            run[end - 5 : end], ["--cap-add", "SYS_ADMIN", "--shm-size=4g", "--env", "PLACE=a b"]
+        )
+        self.assertEqual([run[i + 1] for i, word in enumerate(run) if word == "--network"], ["none"])
+        for word in run[: end - 5]:
+            self.assertNotRegex(word, r"restart|bridge|other|900|detach|^-[dp]")
+
     def test_invalid_settings_stop_the_check_before_starting_the_browser(self) -> None:
         result = self.cell_sh("check", "--cell", str(self.cell), PREFLIGHT_STATUS="1")
         self.assertEqual(result.returncode, 1)
@@ -458,6 +475,21 @@ class CellUpTest(_WithDocker):
         self.assertIn("--name t-loop", result.stdout)
         self.assertEqual([call for call in self.docker("run") if "--detach" in call], [])
         self.assertEqual(self.docker("network", "create"), [])
+
+    def test_other_settings_are_checked_while_the_cell_runs(self) -> None:
+        settings = self.folder / "new.toml"
+        settings.write_text("")
+        words = ("--settings", str(settings))
+        result = self.up("--dry-run", *words, CONTAINER_RUNNING="true")
+        loop_check, preflight = self.docker("run")
+        mount = f"{settings}:{self.cell / 'home' / 'adam.toml'}:ro"
+        for run in (loop_check, preflight):
+            self.assertEqual(run[run.index(mount) - 1], "--volume")
+        self.assertNotIn(str(settings), result.stdout)
+        for options in (words, ("--dry-run", "--settings", str(self.folder / "missing"))):
+            refused = self.cell_sh("up", "--cell", str(self.cell), "--name", "t", *options)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("--settings", refused.stderr)
 
     def test_the_cells_own_options_are_added_to_the_daemons_container_only(self) -> None:
         (self.cell / "daemon-options").write_text(

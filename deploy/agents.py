@@ -94,7 +94,7 @@ def write(path: Path, text: str, mode: int = 0o600) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def run(*words: str, env: dict[str, str] | None = None, stdin: TextIO | None = None,
+def run(*words: str, env: dict[str, str] | None = None, stdin: TextIO | int | None = None,
         capture: bool = False) -> str:
     result = subprocess.run(
         words, check=True, env=env, stdin=stdin, text=True, capture_output=capture,
@@ -162,12 +162,20 @@ class Agent:
         elif self.browser != "chromium":
             self.env["ADAM_BROWSER_EXECUTABLE"] = self.browser
 
-    def cell(self, *args: str, stdin: TextIO | None = None, capture: bool = False) -> str:
+    def cell(self, *args: str, stdin: TextIO | int | None = None, capture: bool = False) -> str:
         return run(str(CELL), *args, env=self.env, stdin=stdin, capture=capture)
 
     def adam(self, *args: str, stdin: TextIO | None = None) -> None:
-        self.cell("adam", "--cell", str(self.directory), *args, stdin=stdin,
-                  capture=args[0] == "init")
+        self.cell("adam", "--cell", str(self.directory), *args, stdin=stdin)
+
+    def init(self) -> None:
+        """Create what the home lacks, as after a create that stopped half way."""
+        home = self.directory / "home"
+        if all((home / item).exists() for item in ("adam.toml", "wiki", "workspace")):
+            return
+        # The input can be the proxies or secrets for the command after this one.
+        self.cell("adam", "--cell", str(self.directory), "init", "--contained",
+                  stdin=subprocess.DEVNULL, capture=True)
 
     def check(self, *, build: bool, offline: bool = False) -> None:
         if not build:
@@ -199,6 +207,23 @@ class Agent:
                 case _:
                     raise Error("The browser did not read the test page.")
         print(f"Browser check passed ({self.browser}).", flush=True)
+
+    def rehearse(self, states: dict[str, str]) -> None:
+        """Find what would keep the agent from starting again, before it is taken down."""
+        with tempfile.TemporaryDirectory(dir=self.directory.parent) as tmp:
+            settings = Path(tmp) / "adam.toml"
+            write(settings, self.runtime, 0o644)
+            self.cell("up", "--cell", str(self.directory), "--name", self.name,
+                      "--loop", self.loop, *self.options,
+                      "--dry-run", "--settings", str(settings), capture=True)
+        host, port = desk(self.runtime)
+        if states.get("daemon") in ("running", "restarting", "paused"):
+            # The daemon itself holds the port it was started with.
+            if port == desk((self.directory / "home/adam.toml").read_text())[1]:
+                return
+        if reason := unavailable(host, port):
+            raise Error(f"Cannot use {host}:{port} for the desk: {reason}. "
+                        "Change [handoff] in adam.toml.")
 
     def configure(self) -> None:
         write(self.directory / "home/adam.toml", self.runtime, 0o644)
@@ -284,6 +309,25 @@ def choose_port(root: Path) -> int:
     raise Error("No desk port available.")
 
 
+def desk(text: str) -> tuple[str, int]:
+    handoff = tables(text).get("handoff", {})
+    return handoff.get("host", "127.0.0.1"), handoff.get("port", 8766)
+
+
+def unavailable(host: str, port: int) -> str | None:
+    """Why nothing can listen there. Other errors are left for Docker to judge."""
+    try:
+        family, _, _, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family) as test:
+            # Connections that just ended do not count, only another listener.
+            test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            test.bind(address)
+    except OSError as error:
+        if error.errno in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):
+            return error.strerror
+    return None
+
+
 def containers(directory: Path) -> dict[str, str]:
     # Docker names are global. Never attach to or take down another folder's agent.
     name = directory.name
@@ -317,12 +361,16 @@ def create(args: argparse.Namespace, directory: Path) -> None:
     agent = Agent(directory, text)
     directory.parent.mkdir(parents=True, exist_ok=True)
     agent.check(build=True)
-    directory.mkdir(mode=0o700)
-    pending = directory / ".proxies-pending"
-    if args.proxies:
-        pending.touch()
-    write(directory / "adam.toml", text)
-    agent.adam("init", "--contained")
+    # The folder appears with its settings and, until they are imported, the
+    # mark for its proxies: the other commands can finish what stops after this.
+    with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+        new = Path(tmp) / "agent"
+        new.mkdir(mode=0o700)
+        write(new / "adam.toml", text)
+        if args.proxies:
+            (new / ".proxies-pending").touch()
+        new.rename(directory)
+    agent.init()
     agent.configure()
     if args.proxies:
         try:
@@ -332,7 +380,7 @@ def create(args: argparse.Namespace, directory: Path) -> None:
             raise Error(
                 f"Import failed. Before starting, run adam proxy add {directory.name} < FILE."
             ) from None
-        pending.unlink()
+        (directory / ".proxies-pending").unlink()
     print(f"Settings: {directory / 'adam.toml'}")
     if not args.no_start:
         agent.start()
@@ -376,6 +424,7 @@ def manage(args: argparse.Namespace, directory: Path) -> None:
     if command in ("account", "proxy"):
         if command == "proxy" and args.action == "add" and args.args:
             raise Error("Pass proxies on standard input: adam proxy add NAME < proxies.txt")
+        agent.init()
         agent.adam(command, args.action, *args.args)
         if command == "proxy" and args.action == "add":
             pending.unlink(missing_ok=True)
@@ -393,10 +442,10 @@ def manage(args: argparse.Namespace, directory: Path) -> None:
             return
         if command == "update" and "running" not in states.values():
             return
+        agent.init()
         if states:
+            agent.rehearse(states)
             run(str(CELL), "down", "--name", name, capture=True)
-        if not (directory / "home/adam.toml").exists():
-            agent.adam("init", "--contained")
         agent.start()
 
 
@@ -410,8 +459,15 @@ def main() -> None:
         if args.command == "doctor":
             print(f"Docker is available. Agents folder: {root}")
         else:
+            failed = False
             for directory in agents(root):
-                manage(args, directory)
+                try:
+                    manage(args, directory)
+                except (Error, OSError) as error:
+                    print(f"{directory.name}   {error}", file=sys.stderr)
+                    failed = True
+            if failed:
+                sys.exit(1)
         return
     directory = root / args.name
     if args.command == "create":

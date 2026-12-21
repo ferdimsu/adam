@@ -117,6 +117,9 @@ Options:
   --follow               links: keep printing the daemon's output
   --dry-run              up: check everything, then print the commands instead
                          of running them
+  --settings FILE        up --dry-run: check FILE in place of
+                         DIR/home/adam.toml, before a cell that may be running
+                         is taken down for it
 
 Environment:
   ADAM_BASE_IMAGE        build the daemon's image on this image instead of
@@ -241,6 +244,7 @@ runtime=""
 dns=""
 follow=0
 dry_run=0
+settings=""
 
 # Reads the options the command allows (a list such as "--name --dry-run");
 # what follows them stays in `rest`.
@@ -268,6 +272,7 @@ parse() {
           --cpuset) cpuset="$2" ;;
           --runtime) runtime="$2" ;;
           --dns) dns="$2" ;;
+          --settings) settings="$2" ;;
         esac
         shift 2
         ;;
@@ -415,6 +420,25 @@ preflight() {
     || die "$home/adam.toml does not fit the daemon's container; see above."
 }
 
+# The cell's own options for the browser check: all but those that only suit a
+# container that stays and has a network. Docker (28.0) refuses --restart
+# beside --rm and an address or alias without a network, a second --network
+# would give the check one, and a name is the running daemon's already.
+passing=()
+passing_options() {
+  local word skip=0
+  passing=()
+  for word in ${extra[@]+"${extra[@]}"}; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "${word%%=*}" in
+      --restart|--name|--cidfile|--publish|-p|--link|--mac-address|--network|--net|--network-alias|--net-alias|--ip|--ip6|--link-local-ip)
+        [[ "$word" = *=* ]] || skip=1 ;;
+      -p?*|--publish-all|-P|--detach|-d|--tty|-t) ;;
+      *) passing+=("$word") ;;
+    esac
+  done
+}
+
 cmd_check() {
   parse "--cell --seccomp" ${@+"$@"}
   no_arguments
@@ -425,8 +449,9 @@ cmd_check() {
   local offline=(--network none --volume "$home/adam.toml:$home/adam.toml:ro")
   preflight "$home" "${offline[@]}" --tmpfs "$state_inside:$permissions" \
     --tmpfs "$home/wiki:$permissions" --tmpfs "$home/workspace:$permissions" >/dev/null
+  passing_options
   exec docker run --rm "${daemon_options[@]}" "${offline[@]}" \
-    ${extra[@]+"${extra[@]}"} -- "$daemon_image" adam check --home "$home" \
+    ${passing[@]+"${passing[@]}"} -- "$daemon_image" adam check --home "$home" \
     'data:text/html,<title>ok</title><h1>the browser works</h1>'
 }
 
@@ -453,18 +478,27 @@ except ConfigError as error:
 '
 
 cmd_up() {
-  parse "--cell --name --loop --seccomp --cpuset --runtime --dns --dry-run" ${@+"$@"}
+  parse "--cell --name --loop --seccomp --cpuset --runtime --dns --dry-run --settings" ${@+"$@"}
   case "$loop" in
     claude|codex) ;;
     *) die "--loop is claude or codex, not $loop" ;;
   esac
+  # Other settings are only for the checks: the containers read the home's own.
+  local instead=()
+  if [ -n "$settings" ]; then
+    [ "$dry_run" = 1 ] || die "--settings goes with --dry-run: the cell itself runs with DIR/home/adam.toml."
+    [ -f "$settings" ] || die "no settings at $settings (--settings)"
+    settings="$(real_file "$settings")"
+  fi
   prepare_daemon
   local home="$cell/home" state="$cell/state" own="$cell/loop" folder
   for folder in wiki workspace; do
     [ -d "$home/$folder" ] || die "$home has no $folder/ folder; \`$0 adam --cell $cell init --contained\` makes it."
   done
   [ ! -f "$cell/daemon-image" ] || note "the daemon's container runs $daemon_image, the image $cell/daemon-image names."
+  [ -z "$settings" ] || instead=(--volume "$settings:$home/adam.toml:ro")
   for folder in "$name-daemon" "$name-loop"; do
+    [ -z "$settings" ] || break
     if running "$folder"; then
       die "the container $folder runs already. Stop the cell first: $0 down --name $name"
     elif exists "$folder"; then
@@ -520,7 +554,8 @@ cmd_up() {
     --volume "$own:/home/adam")
 
   local host
-  host="$(docker run --rm --runtime "$runtime" --user 1000:1000 "${mounts[@]}" --env "ADAM_HOME=$home" \
+  host="$(docker run --rm --runtime "$runtime" --user 1000:1000 "${mounts[@]}" \
+    ${instead[@]+"${instead[@]}"} --env "ADAM_HOME=$home" \
     --entrypoint bash "$loop_image" -c "$loop_check" "$daemon_host")" \
     || die "the loop's container cannot start like this; see above."
   is_host_name "$host" || die "$home/adam.toml says [daemon] host = \"$host\". In a cell the loop reaches the tools by the daemon's name on the cell's network, so it must be a host name, such as \"daemon\". A home made with \`$0 adam --cell $cell init --contained\` has it; in another, set under [daemon]:
@@ -531,7 +566,7 @@ cmd_up() {
   # adam.toml cannot work in that container, and where the desk is published.
   local daemon_mounts=(--volume "$home:$home" --volume "$state:$state_inside")
   local facts tools desk
-  facts="$(preflight "$home" "${daemon_mounts[@]}")"
+  facts="$(preflight "$home" "${daemon_mounts[@]}" ${instead[@]+"${instead[@]}"})"
   read -r tools desk <<EOF
 $facts
 EOF
