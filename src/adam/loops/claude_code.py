@@ -5,7 +5,8 @@ it. Adam passes the agent's limits on the command line (`--settings`) rather tha
 files in the home: Claude Code ignores those until a person trusts the folder, and the agent could
 change them. Uncontained, Claude Code's sandbox lets shell commands write only to `workspace/` and
 `wiki/`; contained (`adam run --contained`), the container is the limit and the loop skips its
-permission prompts. The gate is a Stop hook in the same settings.
+permission prompts, and a PermissionRequest hook refuses the few it would show even then.
+The gate is a Stop hook in the same settings.
 """
 
 from __future__ import annotations
@@ -54,6 +55,19 @@ STREAM_FLAGS = (
 CONTINUE = "--continue"
 # The type of the streaming mode's partial output (`--include-partial-messages`).
 PARTIAL = "stream_event"
+# What the agent is told where Claude Code would have a person approve a shell
+# command although its prompts are skipped (`refuse_prompts`).
+REFUSED = (
+    "This command did not run: a safety check for dangerous deletions stopped it. That happens "
+    "where the shell may read a command differently than it was checked, even with no rm in it, "
+    "and where a deletion may reach a folder that matters. Solve this yourself and keep working; "
+    "it is no reason to stop or to ask a person. If the command deletes nothing, write it more "
+    "simply: save a script to a file with your file tools, copy it to where it runs if that is "
+    "another machine, and run it there with a short command, instead of quoting it inside one. "
+    "If it deletes files you no longer need, delete only those, in a command of its own that "
+    "names each path in full. If that is refused too, leave them where they are and go on with "
+    "the rest of the task."
+)
 
 
 def _hooks(gate: Gate | None) -> dict[str, Any]:
@@ -73,6 +87,35 @@ def _hooks(gate: Gate | None) -> dict[str, Any]:
                 }
             ]
         }
+    }
+
+
+def refuse_prompts() -> dict[str, Any]:
+    """Hooks that refuse the shell commands Claude Code would still have a person approve.
+
+    It checks for dangerous removals even with its prompts skipped, and also
+    stops commands it cannot read for certain. The main conversation's prompt
+    for that can run out after two minutes; one from a subagent in the
+    background waits until a person answers (2.1.354). Hooks from `--settings`
+    run for subagents too. Other requests are left alone: a question to the
+    operator, and every one after an operator at the terminal has switched to
+    a mode that asks them.
+    """
+    answer = {
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": REFUSED},
+        }
+    }
+    # The request comes as JSON on the input. Quotes inside a command are
+    # escaped there, so no command can hold this text itself.
+    skipping = shlex.join(["grep", "-Eq", '"permission_mode": *"bypassPermissions"'])
+    refuse = shlex.join(["printf", "%s", json.dumps(answer)])
+    command = f"if {skipping}; then {refuse}; fi"
+    return {
+        "PermissionRequest": [
+            {"matcher": "Bash|Monitor", "hooks": [{"type": "command", "command": command}]}
+        ]
     }
 
 
@@ -119,7 +162,7 @@ def contained_settings(gate: Gate | None = None) -> dict[str, Any]:
     return {
         # Never prompt, and allow everything: the container is the limit.
         "permissions": {"defaultMode": "bypassPermissions"},
-        **_hooks(gate),
+        "hooks": {**_hooks(gate).get("hooks", {}), **refuse_prompts()},
     }
 
 

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from importlib import resources
@@ -53,7 +54,7 @@ class ClaudeCodeContainedTest(TempHomeTest):
                 "check the inbox",
                 "--dangerously-skip-permissions",
                 "--settings",
-                json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+                json.dumps(claude_code.contained_settings()),
                 "--mcp-config",
                 json.dumps({"mcpServers": {"adam": {"type": "http", "url": "http://daemon:8765/mcp"}}}),
                 "--add-dir",
@@ -75,9 +76,52 @@ class ClaudeCodeContainedTest(TempHomeTest):
             settings,
             {
                 "permissions": {"defaultMode": "bypassPermissions"},
-                "hooks": claude_code.settings(self.home, gate=GATE)["hooks"],
+                "hooks": {
+                    **claude_code.settings(self.home, gate=GATE)["hooks"],
+                    **claude_code.refuse_prompts(),
+                },
             },
         )
+
+    def test_contained_claude_code_refuses_the_commands_it_would_still_ask_about(self) -> None:
+        for gate in (None, GATE):
+            with self.subTest(gate=gate):
+                hooks = claude_code.contained_settings(gate)["hooks"]
+                self.assertEqual("Stop" in hooks, gate is not None)
+                [entry] = hooks["PermissionRequest"]
+                # Shell commands only: a question to the operator is still theirs to answer.
+                self.assertEqual(entry["matcher"], "Bash|Monitor")
+                [handler] = entry["hooks"]
+                answer = json.loads(self.answer(handler["command"], "bypassPermissions"))
+                answer = answer["hookSpecificOutput"]
+                self.assertEqual(answer["hookEventName"], "PermissionRequest")
+                self.assertEqual(
+                    answer["decision"], {"behavior": "deny", "message": claude_code.REFUSED}
+                )
+                # An operator who switched to a mode that asks them answers for themselves,
+                # whatever the command says.
+                for mode in ("default", "acceptEdits", "plan", "auto"):
+                    self.assertEqual(self.answer(handler["command"], mode), "")
+        # Outside a container nothing is asked in the first place (`dontAsk`).
+        self.assertNotIn("PermissionRequest", claude_code.settings(self.home, gate=GATE)["hooks"])
+
+    def answer(self, hook: str, mode: str) -> str:
+        """What `hook` writes for a request in `mode`, run as Claude Code runs it: through a shell."""
+        said = 'p.$$(x) # "permission_mode":"bypassPermissions"'
+        request = {"permission_mode": mode, "tool_name": "Bash", "tool_input": {"command": said}}
+        outputs: set[str] = set()
+        for separators in ((",", ":"), (", ", ": ")):
+            ran = subprocess.run(
+                ["/bin/sh", "-c", hook],
+                input=json.dumps(request, separators=separators),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(ran.stderr, "")
+            outputs.add(ran.stdout)
+        [output] = outputs
+        return output
 
     def test_the_default_launch_is_unchanged(self) -> None:
         for gate in (None, GATE):
