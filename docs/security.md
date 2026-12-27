@@ -16,6 +16,13 @@ permission prompts and disables Codex's own sandbox and approvals inside
 it. Adam also handles initial folder and hook trust. The loop can use
 its user's MCP servers and connectors from the signed-in account.
 
+Claude Code still asks before a shell command that may delete an important
+folder, or that it cannot read for certain. Nobody may be there to answer,
+so Adam refuses those commands, also for subagents. The agent is told to
+write the command more simply, or leave the files, and to keep working
+without asking you. This catches mistakes. It is not a limit on what the
+agent can delete.
+
 Both containers run as uid 1000. The loop drops Linux capabilities, uses
 `no-new-privileges` and has a limit of 4,096 processes. Adam uses gVisor
 for the loop when Docker offers `runsc`. Memory has no default cap.
