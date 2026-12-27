@@ -37,7 +37,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # The image decides their versions, and they do not update themselves (see
 # DISABLE_AUTOUPDATER below). Claude Code's own install script puts its native
 # program in place.
-ARG CLAUDE_CODE_VERSION=2.1.335
+ARG CLAUDE_CODE_VERSION=2.1.358
 ARG CODEX_VERSION=0.173.0
 RUN npm install --global --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
