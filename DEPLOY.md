@@ -144,8 +144,10 @@ An update builds the new version and checks it while the agent still
 runs. It then stops the agent, which ends its current turn, background
 jobs and open requests for a person, and starts the new version. If that
 does not come up, Adam starts the old containers again as they were and
-prints the reason. `adam update` without a name stops at the first agent
-that fails.
+prints the reason. If it cannot put changed settings back, as on a full
+disk, it leaves the old containers stopped, as they would run on the newer
+settings. `adam start one` tries again. `adam update` without a name stops
+at the first agent that fails.
 
 Sign-ins, browser profiles, the vault, the wiki and the workspace stay.
 Your text in [`AGENTS.md`](docs/home.md#choose-a-role) stays too, while

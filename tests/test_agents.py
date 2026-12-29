@@ -389,19 +389,46 @@ case "$*" in *"/one-"*) echo "one-loop running adam:1 /another/folder" ;; esac
         self.adam("update", "one", fails=True, VERSION="2", BROKEN="2", LAST_WORDS=f"echo mine > '{file}'")
         self.assertEqual(file.read_bytes(), settings)
 
-    def test_a_file_that_cannot_be_put_back_does_not_keep_the_agent_down(self) -> None:
+    def test_old_containers_do_not_start_on_newer_settings(self) -> None:
         self.adam("create", "one")
         running = self.containers()
         file = self.agent / "home/adam.toml"
         settings = file.read_bytes()
+        self.config.write_text(self.config.read_text() + "human_speed = 2.0\n")
         # A folder where the file was: nothing can be moved into its place.
         self.env |= {"VERSION": "2", "BROKEN": "2", "ON_READY": f"rm -f '{file}'; mkdir -p '{file}'"}
-        self.assertIn("Could not put back", self.adam("update", "one", fails=True))
-        self.assertEqual(self.containers(), running)
+        for command in ("update", "start"):
+            output = self.adam(command, "one", fails=True)
+            self.assertIn("Could not put back the settings", output)
+            self.assertIn("stay stopped", output)
+            self.assertEqual(self.containers(), [row.replace(" running ", " exited ") for row in running])
         file.rmdir()
         del self.env["BROKEN"], self.env["ON_READY"]
         self.assertIn("runs again as before", self.adam("start", "one"))
+        self.assertEqual(self.containers(), running)
         self.assertEqual(file.read_bytes(), settings)
+
+    def test_settings_that_did_not_change_need_no_room_to_go_back(self) -> None:
+        self.adam("create", "one")
+        running = self.containers()
+        home = self.agent / "home"
+        self.addCleanup(home.chmod, 0o755)
+        # No new file can be made there, as on a full disk.
+        self.env |= {"VERSION": "2", "BROKEN": "2", "ON_READY": f"chmod 555 '{home}'"}
+        self.assertIn("runs again as before", self.adam("update", "one", fails=True))
+        self.assertEqual(self.containers(), running)
+
+    def test_lost_settings_are_not_made_up(self) -> None:
+        self.adam("create", "one")
+        file = self.agent / "home/adam.toml"
+        file.unlink()
+        for command in (("restart", "one"), ("update", "one"), ("account", "list", "one")):
+            self.assertIn("are gone", self.adam(*command, fails=True, VERSION="2"))
+            self.assertFalse(file.exists())
+        self.assertNotIn("down ", self.calls.read_text())
+        self.adam("stop", "one")
+        self.adam("start", "one")
+        self.assertTrue(file.exists())
 
     def test_settings_the_daemon_replaced_are_not_read(self) -> None:
         self.adam("create", "one")
@@ -433,7 +460,7 @@ case "$*" in *"/one-"*) echo "one-loop running adam:1 /another/folder" ;; esac
                          {"one": "adam:2", "three": "adam:1", "two": "adam:1"})
         del self.env["UP_FAILS"]
         output = self.adam("update")
-        self.assertIn("one runs this version already", output)
+        self.assertIn("one runs this version already. If you changed its settings, adam restart one", output)
         self.assertIn("Updated two", output)
 
     def test_an_edited_instructions_file_is_mentioned(self) -> None:

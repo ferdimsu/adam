@@ -721,7 +721,7 @@ EOF
     echo "Created the network $name."
   fi
   local undo="$0 down --name $name removes what was made of the cell so far"
-  ! exists "$name-daemon-previous" || undo="$0 restore --name $name goes back to the containers set aside"
+  ! exists "$name-daemon-previous" || undo="The containers set aside are still there; docs/cells.md says how to go back to them, settings first"
   "${daemon_run[@]}" >/dev/null || die "the daemon's container did not start; see above. $undo."
   echo "Started $name-daemon."
   "${run[@]}" >/dev/null || die "the loop's container did not start; the daemon's runs. $undo."
@@ -853,7 +853,7 @@ cmd_down() {
   if [ "$keep" = 1 ]; then
     only_ours
     if exists "$name-loop-previous" || exists "$name-daemon-previous"; then
-      die "containers of $name are set aside already. Go back to them with $0 restore --name $name, or drop them with forget."
+      die "containers of $name are set aside already. docs/cells.md says how to go back to them, settings first. Drop them with $0 forget --name $name."
     fi
     exists "$name-loop" && exists "$name-daemon" \
       || die "$name lacks a container, so there is no whole cell to set aside. $0 down --name $name removes what there is."

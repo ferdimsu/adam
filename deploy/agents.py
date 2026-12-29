@@ -213,9 +213,14 @@ class Agent:
     def adam(self, *args: str, stdin: TextIO | None = None) -> None:
         self.cell("adam", "--cell", str(self.directory), *args, stdin=stdin)
 
-    def init(self) -> None:
+    def init(self, *, started: bool = False) -> None:
         """Create what the home lacks, as after a create that stopped half way."""
         home = self.directory / "home"
+        if started and not (home / "adam.toml").exists():
+            # New ones would pass for what the containers ran on.
+            raise Error(f"The settings the containers of {self.name} were started with are gone (home/adam.toml). "
+                        f"adam stop {self.name} and then adam start {self.name} start it on those in "
+                        f"{self.directory / 'adam.toml'}.")
         if all((home / item).exists() for item in ("adam.toml", "AGENTS.md", "wiki", "workspace")):
             return
         if (home / "wiki").exists() and not (home / "AGENTS.md").exists():
@@ -324,6 +329,16 @@ class Agent:
                   "The next restart removes them.", file=sys.stderr)
 
 
+def put_back_settings(directory: Path) -> None:
+    before, now = read(directory / BEFORE), directory / "home/adam.toml"
+    try:
+        write(now, before, 0o644)
+    except OSError:
+        # No obstacle, as on a full disk, where they did not change, as in most updates.
+        if read(now) != before:
+            raise
+
+
 def go_back(directory: Path) -> None:
     """Bring back what the agent ran before a start that was not confirmed.
     Can be repeated until it works."""
@@ -338,10 +353,13 @@ def go_back(directory: Path) -> None:
         # The new daemon goes first: until then it can write to the home.
         cell("restore", "--name", name, "--stopped")
         try:
-            write(directory / "home/adam.toml", read(directory / BEFORE), 0o644)
+            put_back_settings(directory)
         except (Error, OSError) as error:
-            # The containers come back either way.
-            problem = f"Could not put back the settings of {name}: {error}"
+            # With the newer ones the old browser could open the profile of
+            # another browser, or go out through another proxy.
+            raise Error(f"Could not put back the settings of {name}: {error}\n"
+                        "Its old containers are back but stay stopped, so that they do not run on "
+                        f"the newer settings. Once this is solved, adam start {name} starts them.") from None
         try:
             cell("adam", "--cell", str(directory), "init", "--instructions")
         except subprocess.CalledProcessError as error:
@@ -352,7 +370,7 @@ def go_back(directory: Path) -> None:
                 print(f"The version {name} goes back to cannot put back its own part of AGENTS.md, "
                       "so that part may be the newer version's.", file=sys.stderr)
             else:
-                problem = problem or f"Could not put back the instructions of {name}: {error.stderr}"
+                problem = f"Could not put back the instructions of {name}: {error.stderr}"
         cell("restore", "--name", name)
     except subprocess.CalledProcessError as error:
         raise Error(f"{error.stderr}Could not start what {name} ran before. adam restart {name} tries "
@@ -600,7 +618,7 @@ def perform(args: argparse.Namespace, directory: Path) -> None:
     if command in ("account", "proxy"):
         if command == "proxy" and args.action == "add" and args.args:
             raise Error("Pass proxies on standard input: adam proxy add NAME < proxies.txt")
-        agent.init()
+        agent.init(started=bool(states))
         agent.adam(command, args.action, *args.args)
         if command == "proxy" and args.action == "add":
             pending.unlink(missing_ok=True)
@@ -618,9 +636,9 @@ def perform(args: argparse.Namespace, directory: Path) -> None:
             print(f"Saved. Run adam restart {name} to switch. Previous browser profiles are kept.")
             return
         if command == "update" and running and agent.current():
-            print(f"{name} runs this version already.")
+            print(f"{name} runs this version already. If you changed its settings, adam restart {name} applies them.")
             return
-        agent.init()
+        agent.init(started=bool(states))
         if states:
             agent.rehearse(states)
         if len(states) == 2:
