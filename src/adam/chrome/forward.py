@@ -5,7 +5,8 @@ to a SOCKS5 proxy at all, so for a proxy with a login it is pointed at a
 `Forwarder` on 127.0.0.1, which passes every connection on to the proxy.
 
 The forwarder never connects to a site itself nor looks up a site's name.
-Whatever fails upstream is answered `502 Bad Gateway`, never `407`. The
+What fails on the way to a site is answered `502 Bad Gateway`, never `407`;
+what a site behind a SOCKS5 proxy sends, or fails to send, is passed on. The
 password is never written into an answer or the log, and an answer, which the
 agent can read, does not say where the proxy is or who logs in there either.
 """
@@ -30,22 +31,34 @@ _SCHEMES = ("http", "https", "socks5")
 # No browser sends a head this large; a client that does is not let near the proxy.
 _HEAD_LIMIT = 64 * 1024
 _HEAD_SECONDS = 30.0
+# Chrome takes no longer head than this of an answer either.
+_ANSWER_HEAD_LIMIT = 256 * 1024
 # Reaching the proxy and logging in there, together.
 _UPSTREAM_SECONDS = 20.0
 _CHUNK = 64 * 1024
 _END = b"\r\n\r\n"
+# Chrome takes bare line ends in an answer too.
+_ANSWER_ENDS = (b"\n\r\n", b"\n\n")
 
 # Headers about the connection to the forwarder, or Chrome's own idea of a login:
 # none of them is for the proxy or the site.
 _REQUEST_HOP_HEADERS = frozenset({"connection", "proxy-connection", "proxy-authorization"})
-# Each request has a connection of its own, so no answer may promise to keep it.
+# Each request sent to an http proxy has a connection of its own, so no answer
+# may promise to keep it.
 _ANSWER_HOP_HEADERS = frozenset({"connection", "proxy-connection", "keep-alive"})
+_PROXY_CONNECTION = frozenset({"proxy-connection"})
 
 # A host name as it may be sent on: letters, digits, dots, dashes (Chrome has
 # already turned international names into this form). It also keeps a SOCKS5
 # name within the 255 bytes the protocol has room for.
 _HOST_NAME = re.compile(r"[A-Za-z0-9_.-]{1,253}")
 _STATUS_LINE = re.compile(r"HTTP/1\.[01] (\d{3})(?: .*)?")
+# What Chrome may take for the status of a proxy login, however odd, and for
+# that of an interim answer: it forgives more than the pattern above. Only
+# where an answer can begin, since any header may hold such a number.
+_ODD_LOGIN = re.compile(rb"(?is)(?:\A|\n\r?\n).{0,4}http[^ \n]* +0*407(?!\d)")
+_ODD_INTERIM = re.compile(rb"(?is).{0,4}http[^ \n]* +0*1(?!01)\d\d(?!\d)")
+_ODD_PROXY_CONNECTION = re.compile(rb"(?im)^proxy-connection[ \t]*:[^\n]*\n")
 
 _REASONS = {
     400: "Bad Request",
@@ -186,19 +199,16 @@ class Forwarder:
                 up_writer.close()
             return
 
-        host, port, path = _absolute_http(request.target)
         if self.upstream.scheme == "socks5":
-            # The tunnel ends at the site itself, which expects the path alone,
-            # and must not be shown the proxy's login.
-            up_reader, up_writer = await self._reach(host, port)
-            first, login = f"{request.method} {path} {request.version}", []
-        else:
-            up_reader, up_writer = await self._reach(None)
-            first, login = request.line, self._login_header()
+            await self._stand_in(request, reader, writer)
+            return
+        _absolute_http(request.target)
+        up_reader, up_writer = await self._reach(None)
         try:
             headers = _without(request.headers, _REQUEST_HOP_HEADERS)
-            up_writer.write(_head(first, *headers, *login, "Connection: close"))
-            await self._relay(reader, writer, up_reader, up_writer, f"{host}:{port}")
+            login = self._login_header()
+            up_writer.write(_head(request.line, *headers, *login, "Connection: close"))
+            await self._relay(reader, writer, up_reader, up_writer)
         finally:
             up_writer.close()
 
@@ -208,7 +218,6 @@ class Forwarder:
         writer: asyncio.StreamWriter,
         up_reader: asyncio.StreamReader,
         up_writer: asyncio.StreamWriter,
-        target: str,
     ) -> None:
         """Pass a plain request's body on and its answer back, checking the answer first."""
         # The body goes on while the answer is awaited: a server may answer
@@ -218,8 +227,6 @@ class Forwarder:
             status, lines = await self._answer_head(up_reader)
             # Passed on, a 407 would make Chrome ask for a login nobody can give.
             if status == 407:
-                if self.upstream.scheme == "socks5":
-                    raise self._failed(f"the site at {target} asked for a proxy login")
                 raise self._login_refused()
             answer = _without(lines[1:], _ANSWER_HOP_HEADERS)
             writer.write(_head(lines[0], *answer, "Connection: close"))
@@ -228,6 +235,112 @@ class Forwarder:
             # With the answer passed back, or failed, a body still coming has nowhere to go.
             sending.cancel()
             await asyncio.wait([sending])
+
+    async def _stand_in(
+        self,
+        request: _Request | None,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Pass plain requests on to the sites themselves, through a SOCKS5 proxy.
+
+        The site is at the end of the tunnel, and must see what it sees of
+        Chrome with no forwarder in between: its headers as they are, and one
+        connection for request after request, for as long as both sides keep it.
+        """
+        up: _Streams | None = None
+        site: tuple[str, int] | None = None
+        try:
+            while request is not None:
+                host, port, path = _absolute_http(request.target)
+                if up is not None and site != (host, port):
+                    up[1].close()
+                    up = None
+                if up is None:
+                    up = await self._reach(host, port)
+                    site = (host, port)
+                up[1].write(
+                    _head(
+                        f"{request.method} {path} {request.version}",
+                        *_as_without_proxy(request.headers),
+                    )
+                )
+                request = await self._exchange(request, reader, writer, up, f"{host}:{port}")
+        finally:
+            if up is not None:
+                up[1].close()
+
+    async def _exchange(
+        self,
+        request: _Request,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        up: _Streams,
+        target: str,
+    ) -> _Request | None:
+        """Pass one request's body on and its answer back; returns the next request, if any.
+
+        Where the answer ends is not looked for: Chrome knows, and only then
+        sends its next request or hangs up. A kept connection the site gave up
+        ends without an answer, on which Chrome asks again on a new one.
+        """
+        asking = asyncio.create_task(_body_then_next(request, reader, up[1]))
+        answering = asyncio.create_task(self._answer_from_site(up[0], writer, target))
+        try:
+            await asyncio.wait({asking, answering}, return_when=asyncio.FIRST_COMPLETED)
+            if not answering.done():
+                try:
+                    return asking.result()
+                except _SiteStoppedReading:
+                    # It may still answer, as with 413 to a body it does not want.
+                    pass
+            await answering
+            return None
+        finally:
+            for task in (asking, answering):
+                task.cancel()
+            await asyncio.gather(asking, answering, return_exceptions=True)
+
+    async def _answer_from_site(
+        self, up_reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str
+    ) -> None:
+        """Pass on what a site sends, from the head of an answer until it hangs up.
+
+        Whatever is wrong with it is Chrome's to judge, as without a proxy: an
+        answer made up here would tell the site's scripts of the forwarder.
+        """
+        while True:
+            head = b""
+            try:
+                head = await up_reader.readuntil(_ANSWER_ENDS)
+                while not head.strip() and len(head) <= 4:
+                    # Empty lines before an answer are no head of their own, as
+                    # long as Chrome looks past them for one.
+                    head += await up_reader.readuntil(_ANSWER_ENDS)
+            except asyncio.IncompleteReadError as error:
+                if _ODD_LOGIN.search(head + error.partial) is None:
+                    writer.write(head + error.partial)
+                return
+            except asyncio.LimitOverrunError:
+                return
+            # Passed on, a 407 would make Chrome ask for a login nobody can give.
+            if _ODD_LOGIN.search(head) is not None:
+                _log.warning("The site at %s asked for a proxy login.", target)
+                return
+            lines = head[: -len(_END)].decode("latin-1").split("\r\n")
+            regular = head.endswith(_END) and head.count(b"\n") == head.count(b"\r\n")
+            match = _STATUS_LINE.fullmatch(lines[0]) if regular else None
+            if match is None:
+                writer.write(_ODD_PROXY_CONNECTION.sub(b"", head))
+                if _ODD_INTERIM.match(head) is not None:
+                    # What follows it could be a 407 again.
+                    continue
+                break
+            # Meant for a proxy, this header would show the site that Chrome obeys it.
+            writer.write(_head(lines[0], *_without(lines[1:], _PROXY_CONNECTION)))
+            if match[1] == "101" or not match[1].startswith("1"):
+                break
+        await _pipe(up_reader, writer)
 
     async def _reach(self, host: str | None, port: int = 0) -> _Streams:
         """A connection to the proxy, logged in; with a host, a tunnel on to host:port."""
@@ -250,7 +363,7 @@ class Forwarder:
     async def _reach_now(self, host: str | None, port: int) -> _Streams:
         proxy = self.upstream
         reader, writer = await asyncio.open_connection(
-            proxy.host, proxy.port, ssl=self._tls, limit=_HEAD_LIMIT
+            proxy.host, proxy.port, ssl=self._tls, limit=_ANSWER_HEAD_LIMIT
         )
         try:
             if host is not None and proxy.scheme == "socks5":
@@ -326,7 +439,7 @@ class Forwarder:
             raise self._failed("the connection closed before an answer came") from None
         except asyncio.LimitOverrunError:
             raise self._failed(
-                f"the answer's head is larger than {_HEAD_LIMIT // 1024} KB"
+                f"the answer's head is larger than {_ANSWER_HEAD_LIMIT // 1024} KB"
             ) from None
         except OSError as error:
             raise self._failed(
@@ -365,9 +478,45 @@ class Forwarder:
         )
 
 
-async def _read_request(reader: asyncio.StreamReader) -> _Request:
+class _SiteStoppedReading(Exception):
+    """The site takes no more of a request's body."""
+
+
+async def _body_then_next(
+    request: _Request, reader: asyncio.StreamReader, sink: asyncio.StreamWriter
+) -> _Request | None:
+    """Pass a request's body on, then wait for the next request; None once Chrome hangs up."""
+    lengths = [
+        value.strip()
+        for name, _, value in (line.partition(":") for line in request.headers)
+        if name.strip().lower() == "content-length"
+    ]
+    if any(line.lower().startswith("transfer-encoding:") for line in request.headers):
+        # Chrome gives a length with every body it sends over HTTP/1.
+        raise _Refusal(400, "A request body needs a Content-Length.")
+    if lengths and not (len(set(lengths)) == 1 and lengths[0].isascii() and lengths[0].isdigit()):
+        raise _Refusal(400, "The Content-Length is not a number.")
+    left = int(lengths[0]) if lengths else 0
     try:
-        head = await asyncio.wait_for(reader.readuntil(_END), _HEAD_SECONDS)
+        while left:
+            data = await reader.read(min(left, _CHUNK))
+            if not data:
+                return None
+            left -= len(data)
+            try:
+                sink.write(data)
+                await sink.drain()
+            except OSError:
+                raise _SiteStoppedReading from None
+        return await _read_request(reader, kept=True)
+    except (OSError, EOFError):
+        return None
+
+
+async def _read_request(reader: asyncio.StreamReader, *, kept: bool = False) -> _Request:
+    """The next request; on a `kept` connection it may be a long time coming."""
+    try:
+        head = await asyncio.wait_for(reader.readuntil(_END), None if kept else _HEAD_SECONDS)
     except TimeoutError:
         raise _Refusal(408, "The request did not arrive in time.") from None
     except asyncio.LimitOverrunError:
@@ -436,6 +585,19 @@ def _describe(error: OSError) -> str:
 
 def _without(lines: list[str], names: frozenset[str]) -> list[str]:
     return [line for line in lines if line.partition(":")[0].strip().lower() not in names]
+
+
+def _as_without_proxy(lines: list[str]) -> list[str]:
+    """A request's headers as Chrome sends them to a site itself.
+
+    There `Connection` stands where a proxy is sent `Proxy-Connection`, with
+    the same value (Chrome 156): anything else shows the site a forwarder.
+    """
+    kept = _without(lines, frozenset({"connection", "proxy-authorization"}))
+    return [
+        line[len("Proxy-") :] if line.lower().startswith("proxy-connection:") else line
+        for line in kept
+    ]
 
 
 def _head(*lines: str) -> bytes:

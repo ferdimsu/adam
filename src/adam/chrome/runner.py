@@ -161,9 +161,11 @@ class Runner:
     async def _screenshot(self, step: Step) -> dict[str, Any]:
         arguments = _given(step)
         name = arguments.pop("name", None) or f"screenshot-{step.index + 1}"
-        data = await self._page.screenshot(**arguments)
+        data, whole = await self._page.screenshot(**arguments)
         self._images.append((data, PNG))
         fields: dict[str, Any] = {"bytes": len(data)}
+        if not whole:
+            fields["cut_off"] = "Only the part of the element that the window shows is on it."
         if self._save is not None:
             file_name = name if name.lower().endswith(".png") else f"{name}.png"
             try:

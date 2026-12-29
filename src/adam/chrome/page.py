@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any, Concatenate, NoReturn, TypeIs
+from typing import Any, Concatenate, NamedTuple, NoReturn, TypeIs
 from urllib.parse import urlsplit
 
 from .cdp import CDPError, ConnectionClosed, Session, TargetClosed
@@ -68,8 +68,6 @@ _AIM_TRIES = 6
 _WHEEL_SCREENS = 12
 # Points tried on an element before it counts as covered.
 _HIT_TRIES = 4
-# Chrome cannot paint a taller picture in one piece.
-_SCREENSHOT_HEIGHT_LIMIT = 16_000
 _TYPE_AHEAD_TRIES = 2
 _VALUE_ECHO_LIMIT = 200
 # From a press on a button to the file chooser it opens.
@@ -877,6 +875,13 @@ class ClosedByPage(TargetClosed):
     window does once it is done. The input was taken; nothing more can be done there."""
 
 
+class Picture(NamedTuple):
+    """A screenshot as PNG, and whether all of what was asked for is on it."""
+
+    png: bytes
+    whole: bool
+
+
 def _action[**P, T](
     method: Callable[Concatenate[Page, P], Awaitable[T]],
 ) -> Callable[Concatenate[Page, P], Awaitable[T]]:
@@ -1641,26 +1646,32 @@ class Page:
         return found["rows"]
 
     async def screenshot(
-        self, *, full_page: bool = False, selector: str | None = None
-    ) -> bytes:
-        if full_page and selector is not None:
-            raise PageError(
-                "INVALID", "A screenshot takes full_page or selector, not both."
-            )
+        self, selector: str | None = None
+    ) -> Picture:
+        """What the window shows, or the part of it that shows an element.
+
+        Never more than that: for a picture that reaches beyond the window
+        Chrome changes the size of the view, and the page hears a `resize`
+        that no person caused (`captureBeyondViewport`, Chrome 156).
+        """
         async with self._turn():
             await self._ready()
             params: dict[str, Any] = {"format": "png"}
+            whole = True
             if selector is not None:
-                params |= await self._element_clip(selector)
-            elif full_page:
-                size = (await self._session.send("Page.getLayoutMetrics"))[
-                    "cssContentSize"
-                ]
-                params |= _clip(
-                    0, 0, size["width"], min(size["height"], _SCREENSHOT_HEIGHT_LIMIT)
-                )
+                measured = await self._into_view(selector)
+                box, seen = measured["box"], measured["seen"]
+                left, top = measured["origin"]
+                whole = _same(box, seen)
+                params["clip"] = {
+                    "x": seen["x"] + left,
+                    "y": seen["y"] + top,
+                    "width": seen["width"],
+                    "height": seen["height"],
+                    "scale": 1,
+                }
             reply = await self._session.send("Page.captureScreenshot", params)
-        return base64.b64decode(reply["data"])
+        return Picture(base64.b64decode(reply["data"]), whole)
 
     @_action
     async def evaluate(self, expression: str) -> Any:
@@ -2849,11 +2860,6 @@ class Page:
         except CDPError, PageError:
             return None
 
-    async def _element_clip(self, selector: str) -> dict[str, Any]:
-        measured = await self._into_view(selector)
-        box, (left, top) = measured["box"], measured["origin"]
-        return _clip(box["x"] + left, box["y"] + top, box["width"], box["height"])
-
     # Scrolling.
 
     async def _scroll_mark(self) -> str:
@@ -3190,14 +3196,6 @@ def _is_field_get(value: object) -> bool:
     return isinstance(value, str) and (
         value in ("text", "html") or (value.startswith("@") and len(value) > 1)
     )
-
-
-def _clip(x: float, y: float, width: float, height: float) -> dict[str, Any]:
-    """Screenshot parameters for one rectangle of the document, wherever it is scrolled."""
-    return {
-        "clip": {"x": x, "y": y, "width": width, "height": height, "scale": 1},
-        "captureBeyondViewport": True,
-    }
 
 
 def _distance_to(to: str, extent: dict[str, Any]) -> float:

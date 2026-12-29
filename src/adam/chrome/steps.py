@@ -535,12 +535,6 @@ _ACTIONS: tuple[_Action, ...] = (
     _Action(
         "screenshot",
         (
-            _Arg(
-                "full_page",
-                "boolean",
-                "Capture the whole page, not only the visible part.",
-                default=False,
-            ),
             _selector("CSS selector of an element to capture on its own."),
             _Arg(
                 "name",
@@ -549,7 +543,7 @@ _ACTIONS: tuple[_Action, ...] = (
                 check=_check_file_name,
             ),
         ),
-        note="name is a file base name",
+        note="window only; name is a file base name",
     ),
     _Action(
         "snapshot",

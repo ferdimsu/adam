@@ -13,9 +13,11 @@ import socket
 import sys
 import tempfile
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from . import stream, wakeups
 from .chrome.browser import ChromeBrowser
@@ -29,6 +31,7 @@ from .config import (
     ConfigError,
     DaemonConfig,
     ManagerConfig,
+    is_loopback,
     load_config,
     load_daemon_config,
     load_manager_config,
@@ -46,6 +49,14 @@ from .wakeups import WakeupError
 
 if TYPE_CHECKING:
     from .handoff.record import Request
+
+
+# A proxy that is not there, for a browser that must reach nothing beyond this machine.
+_NOWHERE = "http://127.0.0.1:9"
+# Left to itself, Chrome goes around a proxy for link-local addresses as well.
+_ONLY_THIS_MACHINE = (
+    "--proxy-bypass-list=<-loopback>;localhost;*.localhost;127.0.0.0/8;[::1]"
+)
 
 
 class CommandError(Exception):
@@ -1136,10 +1147,24 @@ async def _check(config: Config, url: str, *, handoff: bool) -> None:
         )
     except StepError as error:
         raise CommandError(str(error)) from None
+    options = config.browser.chrome_options(Path())
+    proxies = Proxies(config.proxies_file)
+    if proxies.all() or proxies.assignments():
+        # The proxies belong to the profiles, and this browser has none.
+        if not _stays_here(url):
+            raise CommandError(
+                "this home has proxies, and check goes through none of them: the site would see "
+                "this machine's own address. Ask the agent to open the page instead."
+            )
+        # Nor may that page lead anywhere else: all but this machine itself is
+        # looked for at a proxy that is not there.
+        options = replace(
+            options, proxy=_NOWHERE, extra_args=(*options.extra_args, _ONLY_THIS_MACHINE)
+        )
     _warn_if_headless(config)
     with tempfile.TemporaryDirectory(prefix="adam-check-") as folder:
         browser = ChromeBrowser(
-            config.browser.chrome_options(Path(folder) / "profile"),
+            replace(options, profile_dir=Path(folder) / "profile"),
             human_speed=config.browser.human_speed,
         )
         try:
@@ -1154,6 +1179,18 @@ async def _check(config: Config, url: str, *, handoff: bool) -> None:
             raise CommandError(str(error)) from None
         finally:
             await browser.close()
+
+
+def _stays_here(url: str) -> bool:
+    """Whether an address is one of this machine's own, or needs no connection."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme in ("data", "about"):
+        return True
+    return host is not None and is_loopback(host)
 
 
 async def _try_handoff(config: Config, page: Page) -> None:

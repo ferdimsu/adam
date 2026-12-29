@@ -317,7 +317,7 @@ class FrameTests(FrameCase):
 
     async def test_a_picture_of_an_element_inside_frames(self) -> None:
         await self.visit("/outer-nest", "#middle >> #deep >> #go")
-        shot = await self.page.screenshot(selector="#middle >> #deep >> #go")
+        shot, _ = await self.page.screenshot(selector="#middle >> #deep >> #go")
         width, height = png_size(shot)
         self.assertTrue(20 < width < 80 and 15 < height < 40, (width, height))
 

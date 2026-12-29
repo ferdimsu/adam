@@ -22,20 +22,22 @@ import binascii
 import functools
 import json
 import logging
+import random
 import sys
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from starlette.websockets import WebSocket
 
 from ..chrome.cdp import CDPError, Connection, Session
 from . import inputs
 from .inputs import BadInput
+from .lists import LIST_KEYS, LIST_OFFERS, press_in_list
 
 _log = logging.getLogger(__name__)
 
@@ -87,12 +89,15 @@ _NAVIGATION_EVENTS = frozenset(
         "Page.loadEventFired",
     }
 )
-# Besides listing the options, this keeps the press that follows from opening
-# the list in the browser: the press reaches the page like any other, but its
-# default action is cancelled from the desk's own world, once.
-_SELECT_OPTIONS = """function () {
-  if (this.disabled || this.multiple || this.size > 1) return null;
-  if (!this.adamHandoffPress) {
+# Besides listing the options, this can keep the press that follows from
+# opening the list in the browser, as is needed on macOS: the press reaches the
+# page like any other, but its default action is cancelled from the desk's own
+# world, once. The same goes for a Chromium that cannot tell whether a list is
+# open (`:open` came with version 133).
+_SELECT_OPTIONS = """function (keepShut) {
+  const scripted = keepShut || !CSS.supports('selector(:open)');
+  if (!this.isConnected || this.disabled || this.multiple || this.size > 1) return null;
+  if (scripted && !this.adamHandoffPress) {
     this.adamHandoffPress = true;
     this.addEventListener('mousedown', (event) => {
       this.adamHandoffPress = false;
@@ -101,22 +106,84 @@ _SELECT_OPTIONS = """function () {
   }
   const group = (option) => option.parentElement instanceof HTMLOptGroupElement
     ? option.parentElement : null;
+  // The options themselves, since the page may move them before the choice.
+  this.adamHandoffOffer = Array.from(this.options).map((option) =>
+    ({ option, value: option.value, label: option.label, group: (group(option) || {}).label }));
   return {
+    scripted,
     selected: this.selectedIndex,
     options: Array.from(this.options).slice(0, %d).map((option) => ({
       label: option.label || option.text,
       group: group(option) ? group(option).label : '',
       disabled: option.disabled || Boolean(group(option) && group(option).disabled),
+      hidden: getComputedStyle(option).display === 'none' ||
+        Boolean(group(option) && getComputedStyle(group(option)).display === 'none'),
     })),
   };
 }""" % _SELECT_LIMIT_OPTIONS
+# The option offered at a position, if the page still has it as it was offered,
+# or has put a single other one like it in its place.
+_OFFERED = """(select, index) => {
+  const offered = index === null ? null : select.adamHandoffOffer[index];
+  if (!offered || !select.isConnected) return null;
+  const alike = Array.from(select.options).filter((option) => {
+    const group = option.parentElement;
+    return option.value === offered.value && option.label === offered.label &&
+      (group instanceof HTMLOptGroupElement ? group.label : undefined) === offered.group;
+  });
+  if (alike.includes(offered.option)) return offered.option;
+  return alike.length === 1 ? alike[0] : null;
+}"""
+_SELECT_STILL_OFFERS = """function (index) {
+  const option = (%s)(this, index);
+  return Boolean(option && !this.disabled && (%s)(option));
+}""" % (_OFFERED, LIST_OFFERS)
+# The keys that make the person's choice in the open list, or without an index
+# those that close it; null when no list is open. Asked `again`, it answers
+# with something else when the list no longer lets the same options be chosen.
+_SELECT_KEYS = """function (index, again) {
+  const options = Array.from(this.options).filter(%s), before = this.adamHandoffList;
+  if (again && (options.length !== before.length || options.some((o, i) => o !== before[i]))) {
+    return ['changed'];
+  }
+  this.adamHandoffList = options;
+  return (%s)(this, (%s)(this, index));
+}""" % (LIST_OFFERS, LIST_KEYS, _OFFERED)
+# How long the page may take over the press that opens a list, but for the time
+# it shows a dialog, and how long the list may take to open after that.
+_LIST_PRESS_SECONDS = 60.0
+_LIST_DIALOG_SECONDS = 86_400.0
+_LIST_OPEN_SECONDS = 0.5
+# How long the button and the last key are held, and how long the list is looked at.
+_LIST_HOLD_SECONDS = (0.05, 0.12)
+_LIST_LOOK_SECONDS = (0.3, 0.7)
+# How often to start over when a page is busy, or changes a list, while it is
+# closed, and how many of the last tries no longer take the highlight back first.
+_LIST_CLOSE_TRIES = 10
+_LIST_CLOSE_ANYHOW = 3
+_LIST_CLOSE_PAUSE_SECONDS = 0.1
+# How long the end of a handoff waits for a choice under way, and then, twice,
+# for its list to be closed.
+_LIST_END_SECONDS = 10.0
+_LIST_SHUT_SECONDS = 4.0
+_LIST_KEY_CODES = {
+    "Enter": 13,
+    "Escape": 27,
+    "End": 35,
+    "Home": 36,
+    "ArrowUp": 38,
+    "ArrowDown": 40,
+}
+# For a list that cannot be opened: the page can tell these events from a person's.
 _SELECT_CHOOSE = """function (index) {
-  const option = this.options[index];
-  if (!option || option.disabled || this.selectedIndex === index) return;
-  this.selectedIndex = index;
+  const option = (%s)(this, index);
+  if (!option || !(%s)(option) || this.disabled) return false;
+  if (this.selectedIndex === option.index) return true;
+  this.selectedIndex = option.index;
   this.dispatchEvent(new Event('input', { bubbles: true }));
   this.dispatchEvent(new Event('change', { bubbles: true }));
-}"""
+  return true;
+}""" % (_OFFERED, LIST_OFFERS)
 
 
 # The loop only keeps weak references to tasks; these must finish even when
@@ -183,8 +250,34 @@ _FOLLOW_NOTHING = {"autoAttach": False, "waitForDebuggerOnStart": False, "flatte
 
 @dataclass(frozen=True)
 class _Select:
+    """A drop-down list whose options the person is being offered."""
+
     backend_node_id: int
     object_id: str
+    frame_id: str
+    # Where the person pressed it.
+    at: tuple[float, float]
+    # Whether its list is kept shut, and the choice made by a script.
+    scripted: bool = False
+
+
+def _has_a_choice(offer: dict[str, Any]) -> bool:
+    """Whether an offered list has anything to choose but what is chosen already."""
+    return any(
+        index != offer["selected"] and not (option["disabled"] or option["hidden"])
+        for index, option in enumerate(offer["options"])
+    )
+
+
+def _ends_document(method: str, params: dict[str, Any], frame_id: str) -> bool:
+    """Whether an event of a tab means that the document in one of its frames has gone."""
+    if method == "Page.frameNavigated":
+        frame = params.get("frame", {})
+        # A new document in the frame itself, or in the page around it.
+        return frame.get("id") == frame_id or "parentId" not in frame
+    if method == "Page.frameDetached":
+        return params.get("frameId") == frame_id
+    return method == "Inspector.targetCrashed"
 
 
 class DocumentWatch:
@@ -239,17 +332,8 @@ class DocumentWatch:
             if method == "Target.detachedFromTarget" and params.get("sessionId") == own:
                 self._detached = True
                 self._gone.set()
-        elif session_id == own and self._ends_document(method, params):
+        elif session_id == own and _ends_document(method, params, self._frame_id):
             self._gone.set()
-
-    def _ends_document(self, method: str, params: dict[str, Any]) -> bool:
-        if method == "Page.frameNavigated":
-            frame = params.get("frame", {})
-            # A new document in the frame itself, or in the page around it.
-            return frame.get("id") == self._frame_id or "parentId" not in frame
-        if method == "Page.frameDetached":
-            return params.get("frameId") == self._frame_id
-        return method == "Inspector.targetCrashed"
 
 
 @dataclass(frozen=True)
@@ -333,6 +417,7 @@ class Takeover:
         for tab in tabs:
             # Nobody answered; an open dialog would block whoever uses the tab next.
             await tab.dismiss_dialog()
+        await asyncio.gather(*(tab.finish_choice() for tab in tabs))
         await self.hide()
         for tab in tabs:
             await tab.stop()
@@ -559,17 +644,23 @@ class _Tab:
         self.closed = False
         self._takeover = takeover
         self._unsubscribe = lambda: None
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[bool]] = set()
         self._location_task: asyncio.Task[None] | None = None
         self._location_changed = asyncio.Event()
         self._location: tuple[str, str] | None = None
         self._viewport = (1280, 720)
         self._position: tuple[float, float] | None = None
         self._held = 0
+        # Which click in a row the last press was, of those the page was sent.
+        self._clicks = 0
         self._keys_down: dict[str, dict[str, Any]] = {}
         self._chooser: _Chooser | None = None
         self._dialog: dict[str, Any] | None = None
         self._select: _Select | None = None
+        # Whether the person sees this tab.
+        self._shown = False
+        # The browser being made to open a list or to choose from it.
+        self._choosing: asyncio.Task[None] | None = None
         self._files: list[Path] = []
         # The frames of other sites in this tab, by session, and how to stop listening to each.
         self._frames: dict[str, tuple[Session, Callable[[], None]]] = {}
@@ -597,9 +688,11 @@ class _Tab:
         )
 
     def release(self) -> None:
-        """Stop listening to the tab."""
+        """Stop listening to the tab, but for dialogs still to come of what the person did."""
         self._unsubscribe()
-        self._unsubscribe = lambda: None
+        self._unsubscribe = (
+            (lambda: None) if self.closed else self.session.subscribe(self._on_late_dialog)
+        )
         for frame, unsubscribe in self._frames.values():
             unsubscribe()
             self._frames[frame.session_id] = (frame, lambda: None)
@@ -608,10 +701,31 @@ class _Tab:
         if self._dialog is not None and not self.closed:
             await self._quietly("Page.handleJavaScriptDialog", {"accept": False})
 
+    def _on_late_dialog(self, method: str, _: dict[str, Any]) -> None:
+        if method == "Page.javascriptDialogOpening":
+            self._fire("Page.handleJavaScriptDialog", {"accept": False})
+
+    async def finish_choice(self) -> None:
+        """Wait for a choice under way: a list left open would take the next one's input."""
+        choosing = self._choosing
+        if choosing is not None:
+            await asyncio.wait({choosing}, timeout=_LIST_END_SECONDS)
+            choosing.cancel()
+            await asyncio.gather(choosing, return_exceptions=True)
+
     async def stop(self) -> None:
         """Switch off what `start` switched on."""
         self.release()
-        self._chooser = self._dialog = self._select = None
+        await self.finish_choice()
+        self._drop_select()
+        try:
+            await self._switch_off()
+        finally:
+            self._unsubscribe()
+            self._unsubscribe = lambda: None
+
+    async def _switch_off(self) -> None:
+        self._chooser = self._dialog = None
         self._files.clear()
         frames, self._frames = list(self._frames), {}
         if self.closed:
@@ -632,6 +746,7 @@ class _Tab:
 
     async def show(self) -> None:
         """Start sending the tab's picture, beginning with whatever is waiting for the person."""
+        self._shown = True
         self._location = None
         if self._dialog is not None:
             self._notice(self._dialog)
@@ -652,7 +767,10 @@ class _Tab:
 
     async def hide(self) -> None:
         """Stop sending the picture and let go of every key and button held down."""
-        self._select = None
+        self._shown = False
+        self._drop_select()
+        if self._choosing is not None:
+            await asyncio.wait({self._choosing}, timeout=_RELEASE_TIMEOUT_SECONDS)
         if self._location_task is not None:
             self._location_task.cancel()
             await asyncio.gather(self._location_task, return_exceptions=True)
@@ -667,6 +785,28 @@ class _Tab:
             await self._quietly("Page.stopScreencast")
 
     async def input(self, message: dict[str, Any]) -> None:
+        if (
+            self._choosing is not None
+            and message.get("t") in ("mouse", "wheel", "key", "text")
+            and message.get("a") != "up"
+        ):
+            # For the moment it takes, the browser is busy making the person's choice.
+            self._clicks = 0
+            return
+        if (
+            self._select is not None
+            and not self._select.scripted
+            and (message.get("t") in ("key", "text", "wheel") or message.get("a") == "move")
+            and message.get("a") != "up"
+        ):
+            # Meant for the list, but the page has not been pressed there yet:
+            # the keys would go to whatever has its focus. And the pointer, with
+            # its wheel, stays on the list for the page while the person goes to
+            # the options.
+            if message.get("key") == "Escape":
+                self._drop_select()
+                self._notice({"t": "select_closed"})
+            return
         match message.get("t"):
             case "mouse":
                 await self._mouse(message)
@@ -680,9 +820,9 @@ class _Tab:
             case "dialog":
                 self._answer_dialog(message)
             case "select":
-                await self._choose(message.get("index"))
+                self._choose(message.get("index"))
             case "select_cancel":
-                await self._choose(None)
+                self._drop_select()
             case "file_cancel":
                 self._chooser = None
                 self._files.clear()
@@ -742,6 +882,10 @@ class _Tab:
             self._takeover.tab_crashed(self)
         elif method in _NAVIGATION_EVENTS:
             self._location_changed.set()
+        if self._select is not None and _ends_document(method, params, self._select.frame_id):
+            # The list went with its page, and keys are for what is there now.
+            self._drop_select()
+            self._notice({"t": "select_closed"})
 
     def _on_frame(self, params: dict[str, Any]) -> None:
         # Acknowledged at once, whatever the person's connection does: Chrome
@@ -813,7 +957,16 @@ class _Tab:
         if action == "down":
             if self._held & bit:
                 return
+            if self._select is not None:
+                self._drop_select()
+                self._notice({"t": "select_closed"})
             on_list = name == "left" and await self._open_select(at)
+            if on_list and not (self._select is not None and self._select.scripted):
+                # The press goes to the page once the person has chosen.
+                self._clicks = 0
+                return
+            # The person's page counts presses that never got to this one.
+            count = self._clicks = min(count, self._clicks + 1)
             if at != self._position:
                 self._move(at, held, droppable=False)
             self._held |= bit
@@ -825,11 +978,13 @@ class _Tab:
         elif action == "up":
             if self._held & bit:
                 self._held &= ~bit
-                self._press("mouseReleased", at, name, count, held)
+                self._press("mouseReleased", at, name, min(count, self._clicks), held)
         else:
             raise BadInput(f"Unknown mouse action {action!r}.")
 
-    def _move(self, at: tuple[float, float], modifiers: int, *, droppable: bool = True) -> None:
+    def _move(
+        self, at: tuple[float, float], modifiers: int, *, droppable: bool = True
+    ) -> asyncio.Task[bool] | None:
         self._position = at
         event = inputs.mouse_event(
             "mouseMoved",
@@ -839,7 +994,7 @@ class _Tab:
             count=0,
             modifiers=modifiers,
         )
-        self._fire("Input.dispatchMouseEvent", event, droppable=droppable)
+        return self._fire("Input.dispatchMouseEvent", event, droppable=droppable)
 
     def _press(
         self, kind: str, at: tuple[float, float], name: str, count: int, modifiers: int
@@ -857,6 +1012,9 @@ class _Tab:
         event = inputs.key_event(message, down=action == "down", mac=self._takeover.mac)
         name = event["code"] or event["key"]
         if action == "down":
+            if event.get("autoRepeat") and name not in self._keys_down:
+                # Held since before the page was sent keys again: it never went down there.
+                return
             self._keys_down[name] = event
         elif self._keys_down.pop(name, None) is None:
             return
@@ -889,10 +1047,12 @@ class _Tab:
         """If a drop-down list is at this point, offer its options to the person instead.
 
         Chrome draws an open list in a window of its own, which the screencast
-        does not show (on macOS a system menu that holds the browser up until
-        it is closed), so a press that opened one would leave the person
-        looking at nothing while the page waits for a choice. The press itself
-        still goes to the page; only the opening is prevented.
+        does not show, and which would take all input while the person makes up
+        their mind. So the press waits until they have chosen, and the list is
+        only open while the choice is made in it (see `_make_choice`); of an
+        offer they leave, the page hears nothing. On macOS the list is a system
+        menu that holds the browser up until it is closed: there the press goes
+        to the page at once, and only the opening is prevented.
         """
         if self._dialog is not None:
             return False
@@ -914,46 +1074,287 @@ class _Tab:
                     "DOM.resolveNode",
                     {"backendNodeId": node, "executionContextId": world["executionContextId"]},
                 )
-                object_id = resolved["object"]["objectId"]
-                listed = await self.session.send(
-                    "Runtime.callFunctionOn",
-                    {
-                        "objectId": object_id,
-                        "functionDeclaration": _SELECT_OPTIONS,
-                        "returnByValue": True,
-                    },
-                )
+                select = _Select(node, resolved["object"]["objectId"], found["frameId"], at)
+                offer = await self._options_of(select)
         except (CDPError, TimeoutError, KeyError):
             return False
-        options = listed.get("result", {}).get("value")
-        if not isinstance(options, dict):
+        if offer is None:
             return False
-        self._select = _Select(node, object_id)
-        self._notice({"t": "select", **options})
+        scripted = offer["scripted"] is True
+        if scripted or _has_a_choice(offer):
+            self._offer(replace(select, scripted=scripted), offer)
+        else:
+            self._choosing = asyncio.get_running_loop().create_task(self._fill_list(select))
         return True
 
-    async def _choose(self, index: object) -> None:
-        """Apply the person's choice from the offered list; None closes it without one."""
+    def _offer(self, select: _Select, offer: dict[str, Any]) -> None:
+        self._select = select
+        self._notice({"t": "select", "selected": offer["selected"], "options": offer["options"]})
+
+    async def _options_of(self, select: _Select) -> dict[str, Any] | None:
+        listed = await self._ask_select(select, _SELECT_OPTIONS, self._takeover.mac)
+        return cast(dict[str, Any], listed) if isinstance(listed, dict) else None
+
+    async def _fill_list(self, select: _Select) -> None:
+        """Open a list with nothing to choose, and offer what is in it then.
+
+        Many a page fills a list only when it is pressed. A person would press
+        it, see what there is and close it again, as is done here.
+        """
+        offer = None
+        try:
+            offer = await self._at_list(select, self._look_into(select))
+        finally:
+            self._choosing = None
+        if offer is not None and self._shown:
+            self._offer(select, offer)
+        else:
+            # The person has left, or the press took the page elsewhere.
+            self._release_select(select)
+
+    async def _look_into(self, select: _Select) -> dict[str, Any] | None:
+        if await self._press_list(select) is not False:
+            await asyncio.sleep(random.uniform(*_LIST_LOOK_SECONDS))
+            await self._close_list(select)
+        return await self._options_of(select)
+
+    async def _at_list[T](self, select: _Select, work: Awaitable[T]) -> T | None:
+        """Do something that may open a list, and leave none open however it ends."""
+        try:
+            try:
+                return await work
+            except (CDPError, TimeoutError) as error:
+                _log.debug("A drop-down list could not be worked: %s", error)
+                await self._close_list(select)
+                return None
+        except asyncio.CancelledError:
+            await self._shut_list(select)
+            raise
+
+    def _drop_select(self) -> None:
+        """Take back the offer of a list's options."""
+        select, self._select = self._select, None
+        if select is not None:
+            self._release_select(select)
+
+    def _release_select(self, select: _Select) -> None:
+        self._fire("Runtime.releaseObject", {"objectId": select.object_id})
+
+    def _choose(self, index: object) -> None:
+        """Begin to make the person's choice from the offered list."""
+        if index is None:
+            self._drop_select()
+            return
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise BadInput(f"An option is chosen by its position, not {index!r}.")
         select, self._select = self._select, None
         if select is None:
             return
+        # On its own, so that a dialog the choice opens can be answered meanwhile,
+        # and so that it is finished when the person leaves in the middle of it.
+        self._choosing = asyncio.get_running_loop().create_task(self._make_choice(select, index))
+
+    async def _make_choice(self, select: _Select, index: int) -> None:
+        """Choose in the browser as a person does: press the list, look, pick by keyboard.
+
+        The page sees the press, then the choice, both trusted. Only where a
+        press opens no list is the choice made by a script, which it can tell.
+        """
+        made = None
         try:
-            if index is None:
-                return
-            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
-                raise BadInput(f"An option is chosen by its position, not {index!r}.")
-            # The person may have clicked elsewhere since the list was offered.
-            await self._quietly("DOM.focus", {"backendNodeId": select.backend_node_id})
-            await self._quietly(
-                "Runtime.callFunctionOn",
-                {
-                    "objectId": select.object_id,
-                    "functionDeclaration": _SELECT_CHOOSE,
-                    "arguments": [{"value": index}],
-                },
-            )
+            made = await self._at_list(select, self._choose_from(select, index))
         finally:
-            await self._quietly("Runtime.releaseObject", {"objectId": select.object_id})
+            self._release_select(select)
+            self._choosing = None
+        if not made:
+            self._notice({"t": "select_failed"})
+
+    async def _choose_from(self, select: _Select, index: int) -> bool:
+        if select.scripted:
+            return await self._choose_by_script(select, index)
+        opened = await self._press_list(select, index)
+        if opened is False:
+            return await self._choose_by_script(select, index)
+        if opened and await self._choose_in_list(select, index):
+            return True
+        await self._close_list(select)
+        return False
+
+    async def _still_there(self, select: _Select, index: int | None) -> bool:
+        """Whether the list is still where it was pressed, with the option to choose, if any."""
+        x, y = select.at
+        found = await self.session.send(
+            "DOM.getNodeForLocation", {"x": int(x), "y": int(y)}, timeout=_LOOKUP_TIMEOUT_SECONDS
+        )
+        return found.get("backendNodeId") == select.backend_node_id and (
+            index is None
+            or await self._ask_select(select, _SELECT_STILL_OFFERS, index) is True
+        )
+
+    async def _press_list(self, select: _Select, index: int | None = None) -> bool | None:
+        """Press the select, if it is still there with the option to choose.
+
+        Returns whether its list opened, None when that cannot be told; raises
+        `CDPError` when it was not pressed.
+        """
+        if select.at != self._position:
+            # As with a finger, which comes from nowhere. The press follows once
+            # the pointer is there, as it would with a hand on the mouse.
+            moved = self._move(select.at, 0, droppable=False)
+            if not await _arrived(moved):
+                raise CDPError("The pointer could not be moved to the list.")
+            await asyncio.sleep(random.uniform(*_LIST_HOLD_SECONDS))
+        # Looked at last: the pointer coming back may have opened a menu above it.
+        if not await self._still_there(select, index):
+            raise CDPError("The list is no longer there as it was offered.")
+        pressed, handled, opened = True, False, False
+        try:
+            # Not answered before the page has handled it, and any dialog it shows is closed.
+            await self._press_and_wait(select.at)
+            handled = True
+            # Seen at once, since a list the page soon closes did open.
+            opened = await self._list_keys(select, None, False) is not None
+            await asyncio.sleep(random.uniform(*_LIST_HOLD_SECONDS))
+        except CDPError:
+            pressed = handled
+            raise
+        except TimeoutError as error:
+            _log.debug("The press on a drop-down list was not handled: %s", error)
+        finally:
+            if pressed:
+                self._press("mouseReleased", select.at, "left", 1, 0)
+        deadline = asyncio.get_running_loop().time() + _LIST_OPEN_SECONDS
+        try:
+            while not opened and await self._list_keys(select, None, False) is None:
+                if asyncio.get_running_loop().time() >= deadline:
+                    return False if handled else None
+                await asyncio.sleep(0.02)
+        except (CDPError, TimeoutError):
+            return None
+        return True
+
+    async def _press_and_wait(self, at: tuple[float, float]) -> None:
+        """Press the left button, and wait until the page has handled it.
+
+        For as long as a dialog of the page's is showing, since the list opens
+        when the person has answered it, however late that is.
+        """
+        event = inputs.mouse_event(
+            "mousePressed", at, button="left", held=inputs.BUTTON_BITS["left"], count=1, modifiers=0
+        )
+        pressing = asyncio.get_running_loop().create_task(
+            self.session.send("Input.dispatchMouseEvent", event, timeout=_LIST_DIALOG_SECONDS)
+        )
+        try:
+            while not (await asyncio.wait({pressing}, timeout=_LIST_PRESS_SECONDS))[0]:
+                if self._dialog is None:
+                    raise TimeoutError
+            pressing.result()
+        finally:
+            pressing.cancel()
+
+    async def _choose_in_list(self, select: _Select, index: int) -> bool:
+        await asyncio.sleep(random.uniform(*_LIST_LOOK_SECONDS))
+        look = functools.partial(self._list_keys, select, index)
+        try:
+            return await press_in_list(look, self._press_in_list) == "Enter"
+        except (CDPError, TimeoutError) as error:
+            _log.debug("A drop-down list could not be worked: %s", error)
+            return False
+
+    async def _shut_list(self, select: _Select) -> None:
+        """Close the list of a choice that is cut short, in the little time there is."""
+        for anyhow in (False, True):
+            with suppress(TimeoutError):
+                async with asyncio.timeout(_LIST_SHUT_SECONDS):
+                    await self._close_list(select, anyhow=anyhow)
+                    return
+
+    async def _close_list(self, select: _Select, *, anyhow: bool = False) -> None:
+        """Close the select's list if it is open, however busy the page is just now.
+
+        With `anyhow`, without first taking the highlight back to the choice as it was.
+        """
+        look = functools.partial(self._list_keys, select, None)
+        for left in reversed(range(_LIST_CLOSE_TRIES)):
+            try:
+                if left >= _LIST_CLOSE_ANYHOW and not anyhow:
+                    await press_in_list(look, self._press_in_list)
+                elif await look(False) is not None:
+                    # Better a choice nobody made than a list that takes all input unseen.
+                    await self._press_in_list("Escape")
+                if await look(False) is None:
+                    return
+            except (CDPError, TimeoutError) as error:
+                # A page still at work on the press may yet open the list.
+                _log.debug("A drop-down list was not closed: %s", error)
+            if self.closed:
+                return
+            await asyncio.sleep(_LIST_CLOSE_PAUSE_SECONDS)
+        _log.info("A drop-down list may still be open, unless its page has gone.")
+
+    async def _choose_by_script(self, select: _Select, index: int) -> bool:
+        await self._quietly("DOM.focus", {"backendNodeId": select.backend_node_id})
+        try:
+            chosen = await self._ask_select(
+                select, _SELECT_CHOOSE, index, seconds=_INPUT_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            # Not answered while a dialog that the choice opened is showing.
+            return self._dialog is not None
+        return chosen is True
+
+    async def _list_keys(
+        self, select: _Select, index: int | None, again: bool
+    ) -> list[str] | None:
+        """The keys that make a choice in the select's list; None when it is not open."""
+        return await self._ask_select(select, _SELECT_KEYS, index, again)
+
+    async def _ask_select(
+        self,
+        select: _Select,
+        function: str,
+        *arguments: object,
+        seconds: float = _LOOKUP_TIMEOUT_SECONDS,
+    ) -> Any:
+        """What a function answers about the select, in the desk's own world."""
+        answer = await self.session.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": select.object_id,
+                "functionDeclaration": function,
+                "arguments": [{"value": argument} for argument in arguments],
+                "returnByValue": True,
+            },
+            timeout=seconds,
+        )
+        if "exceptionDetails" in answer:
+            raise CDPError("The list could not be looked at.")
+        return answer.get("result", {}).get("value")
+
+    async def _press_in_list(self, key: str) -> None:
+        message = {"key": key, "code": key, "keyCode": _LIST_KEY_CODES[key]}
+        down, up = (
+            inputs.key_event(message, down=down, mac=self._takeover.mac) for down in (True, False)
+        )
+        # The key goes up again whatever happens: nothing else would lift it.
+        if key in ("Enter", "Escape"):
+            # Not answered while a dialog that the choice opened is showing.
+            pressed = self._fire("Input.dispatchKeyEvent", down)
+            try:
+                await asyncio.sleep(random.uniform(*_LIST_HOLD_SECONDS))
+            finally:
+                self._fire("Input.dispatchKeyEvent", up)
+            arrived = await _arrived(pressed, _LIST_OPEN_SECONDS)
+        else:
+            arrived = False
+            try:
+                arrived = await self._quietly("Input.dispatchKeyEvent", down)
+            finally:
+                lifted = self._fire("Input.dispatchKeyEvent", up)
+            arrived = await _arrived(lifted) and arrived
+        if not arrived:
+            raise CDPError(f"The key {key} did not reach the list.")
 
     async def _report_location(self) -> None:
         """Tell the person where they are, whenever the address or the title changes."""
@@ -982,7 +1383,7 @@ class _Tab:
         *,
         droppable: bool = False,
         session: Session | None = None,
-    ) -> None:
+    ) -> asyncio.Task[bool] | None:
         """Send a command without waiting for its answer, in the order of the calls.
 
         Waiting would make every event queue behind the one before it, and a
@@ -990,18 +1391,30 @@ class _Tab:
         `session` is that of a frame, where the command is not for the tab itself.
         """
         if self.closed or (droppable and len(self._tasks) >= INPUT_BACKLOG_LIMIT):
-            return
+            return None
         task = asyncio.get_running_loop().create_task(self._quietly(method, params, session))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     async def _quietly(
         self, method: str, params: dict[str, Any] | None = None, session: Session | None = None
-    ) -> None:
+    ) -> bool:
+        """Send a command whose failure changes nothing here; False if it failed."""
         try:
             await (session or self.session).send(method, params, timeout=_INPUT_TIMEOUT_SECONDS)
         except (CDPError, TimeoutError) as error:
             _log.debug("%s was not carried out: %s", method, error)
+            return False
+        return True
+
+
+async def _arrived(sent: asyncio.Task[bool] | None, seconds: float | None = None) -> bool:
+    """Whether the browser took a command, or has not said otherwise within some seconds."""
+    if sent is None:
+        return False
+    done, _ = await asyncio.wait({sent}, timeout=seconds)
+    return not done or (not sent.cancelled() and sent.result())
 
 
 async def detach(session: Session) -> None:

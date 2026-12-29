@@ -1168,6 +1168,38 @@ class DaemonTest(unittest.TestCase):
         again, _ = await self.call("human_wait", {"id": request})
         self.assertEqual(again["status"], "done")
 
+    async def test_the_tab_stays_the_persons_until_it_has_been_given_back(self) -> None:
+        await self.run_steps({"do": "goto", "url": self.site.page("form.html")})
+        asked, _ = await self.call(
+            "human_request", {"kind": "authenticate", "instructions": "Log in."}
+        )
+        giving_back = threading.Event()
+        stop = Takeover.stop
+
+        async def slow(takeover: Takeover) -> None:
+            while not giving_back.is_set():
+                await asyncio.sleep(0.02)
+            await stop(takeover)
+
+        with (
+            mock.patch.object(Takeover, "stop", slow),
+            mock.patch.object(self.tools, "_wait_seconds", 0.3),
+        ):
+            finishing = asyncio.ensure_future(self.finish(self.handoff_id(), "done", ""))
+            try:
+                await asyncio.sleep(0.3)
+                refused = await self.run_steps({"do": "read"})
+                self.assertEqual(refused["error"]["code"], "HUMAN_IN_CONTROL")
+                standing, _ = await self.call("human_wait", {"id": asked["id"]})
+                self.assertEqual(standing["status"], "waiting")
+                self.assertIn("being given back", standing["message"])
+            finally:
+                giving_back.set()
+                await finishing
+        done, _ = await self.call("human_wait", {"id": asked["id"]})
+        self.assertEqual(done["status"], "done")
+        self.assertTrue((await self.run_steps({"do": "read"}))["completed"])
+
     async def test_a_decision_needs_no_browser(self) -> None:
         asked, _ = await self.call(
             "human_request",

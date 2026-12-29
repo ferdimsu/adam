@@ -142,7 +142,7 @@ SHORTEST: list[tuple[dict[str, Any], dict[str, Any]]] = [
         {"do": "extract", "selector": ".card", "fields": {"title": "text"}},
         {"selector": ".card", "fields": {"title": "text"}, "limit": 50},
     ),
-    ({"do": "screenshot"}, {"full_page": False, "selector": None, "name": None}),
+    ({"do": "screenshot"}, {"selector": None, "name": None}),
     ({"do": "snapshot"}, {"max_elements": 100}),
     (
         {"do": "evaluate", "expression": "document.title"},
@@ -167,7 +167,7 @@ EXPLICIT: list[dict[str, Any]] = [
     {"do": "wait", "selector": "#spinner", "state": "hidden", "timeout_ms": 2000},
     {"do": "read", "selector": "main", "format": "text", "max_chars": 500},
     {"do": "extract", "selector": ".card", "fields": FIELDS, "limit": 12},
-    {"do": "screenshot", "full_page": True, "name": "checkout-1"},
+    {"do": "screenshot", "name": "checkout-1"},
     {"do": "screenshot", "selector": "#chart", "name": "chart.v2"},
     {"do": "snapshot", "max_elements": 20},
 ]
@@ -390,7 +390,6 @@ class ParseTest(unittest.TestCase):
                 {"do": "type", "selector": "a", "text": ["x"]},
                 '"text" must be a string.*an array',
             ),
-            ({"do": "screenshot", "full_page": 1}, '"full_page" must be true or false'),
             (
                 {"do": "extract", "selector": "a", "fields": ["title"]},
                 '"fields" must be an object, but got an array',
