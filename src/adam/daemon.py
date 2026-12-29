@@ -55,7 +55,10 @@ work in the one called "main". Calls on different tabs run at the same time,
 so when you hand work to subagents, give each one a tab name of its own and
 tell it to pass that name on every call; two agents in one tab would navigate
 each other away. Close a tab when its work is done: the number of open tabs is
-limited. browser_tabs shows what is open.
+limited, and each takes memory. browser_tabs shows what is open, how long each
+tab has been idle and roughly how much memory each profile's browser takes. Leave a
+profile's last tab open unless you are done with the profile: closing it quits
+the browser, which can end logins.
 
 A profile is one identity. All tabs of a profile share its cookies and
 logins; another profile shares nothing with it. Use the default profile

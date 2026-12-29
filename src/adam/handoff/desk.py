@@ -131,6 +131,8 @@ class Desk:
         self._record = record
         self._clock = clock
         self._entries: dict[str, _Entry] = {}
+        # Told of each request the moment it ends, however it ends.
+        self.on_ended: Callable[[Handoff], None] | None = None
         # Pages being taken over right now, so two requests cannot both get one.
         self._starting: set[str] = set()
         # One task for each lot of files a page was given, until they are deleted.
@@ -306,6 +308,8 @@ class Desk:
         handoff.status = status
         handoff.note = note.strip()[:NOTE_LIMIT_CHARS]
         try:
+            if self.on_ended is not None:
+                self.on_ended(handoff)
             if entry.viewer is not None:
                 await entry.viewer.leave({"t": "end", "status": status}, CLOSE_ENDED)
             if entry.takeover is not None:

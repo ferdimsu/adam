@@ -13,16 +13,18 @@ import os
 import shutil
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest import mock
 
 import mcp_types
 import uvicorn
@@ -31,6 +33,7 @@ from mcp import Client
 from test_chrome_page import CHROME, PNG_SIGNATURE, browsers_on, click_as_a_person, data_page
 
 from adam.agent_tools import AgentTools
+from adam.chrome.cdp import Connection
 from adam.chrome.steps import STEPS_SCHEMA
 from adam.config import load_config
 from adam.daemon import (
@@ -43,6 +46,7 @@ from adam.daemon import (
     tell_operator,
 )
 from adam.handoff import Handoff
+from adam.handoff.live import Takeover
 from adam.home import init_home
 from adam.vault import GENERATED_LENGTH, Account, Vault
 
@@ -383,6 +387,227 @@ class DaemonTest(unittest.TestCase):
         )
         again, _ = await self.call("browser_close", {"tab": "forms"})
         self.assertIs(again["closed"], False)
+
+    def aged(self, tab: str, minutes: float) -> None:
+        """Have a tab of the default profile last used that much earlier."""
+        state = self.tools._tabs["default", tab]  # pyright: ignore[reportPrivateUsage]
+        state.used_at -= minutes * 60
+
+    async def test_the_list_says_how_long_each_tab_was_idle(self) -> None:
+        self.close_afterwards("older", "newer")
+        for tab in ("older", "newer"):
+            await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab=tab)
+        self.aged("older", 2.5)
+        # Listing a tab is not using it; working in it is.
+        for _ in range(2):
+            listed = (await self.tabs())["default"]
+            self.assertEqual((listed["older"]["idle_minutes"], listed["newer"]["idle_minutes"]), (2, 0))
+        await self.run_steps({"do": "read", "selector": "h1", "format": "text"}, tab="older")
+        self.assertEqual((await self.tabs())["default"]["older"]["idle_minutes"], 0)
+
+    async def test_a_tab_is_not_idle_while_a_call_works_in_it(self) -> None:
+        self.close_afterwards("busy")
+        await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab="busy")
+        run = asyncio.create_task(self.run_steps({"do": "wait", "ms": 1500}, tab="busy"))
+        await asyncio.sleep(0.5)
+        self.aged("busy", 10)
+        self.assertFalse(run.done())
+        self.assertEqual((await self.tabs())["default"]["busy"]["idle_minutes"], 0)
+        await run
+        self.assertEqual((await self.tabs())["default"]["busy"]["idle_minutes"], 0)
+
+    async def test_a_tab_closed_while_a_call_waits_for_it_keeps_one_lock(self) -> None:
+        self.close_afterwards("keeps", "reused")
+        for tab in ("keeps", "reused"):
+            await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab=tab)
+        state = self.tools._tabs["default", "reused"]  # pyright: ignore[reportPrivateUsage]
+        async with state.lock:
+            closing = asyncio.create_task(self.call("browser_close", {"tab": "reused"}))
+            await asyncio.sleep(0.3)
+            waiting = asyncio.create_task(self.run_steps({"do": "wait", "ms": 1500}, tab="reused"))
+            await asyncio.sleep(0.3)
+        await closing
+        await asyncio.sleep(0.5)
+        self.aged("reused", 10)
+        self.assertFalse(waiting.done())
+        self.assertEqual((await self.tabs())["default"]["reused"]["idle_minutes"], 0)
+        self.assertNotIn("notice", await waiting)
+
+    async def test_a_tab_a_person_has_is_not_idle(self) -> None:
+        self.close_afterwards("handed")
+        await self.run_steps({"do": "goto", "url": self.site.page("form.html")}, tab="handed")
+        await self.call(
+            "human_request",
+            {"kind": "authenticate", "instructions": "Log in.", "tab": "handed"},
+        )
+        self.aged("handed", 10)
+        listed = (await self.tabs())["default"]["handed"]
+        self.assertEqual((listed["person_has_it"], listed["idle_minutes"]), (True, 0))
+
+        # The person finishes while nobody waits for them, and it is noticed later.
+        await self.finish(self.handoff_id(), "done", "Logged in.")
+        page = self.tools.browser.tabs["handed"]
+        handling = (page.accept_dialogs, page.close_new_tabs)
+        self.assertEqual(handling, (False, False))
+        self.aged("handed", 5)
+        # Not even the desk remembers the request by then.
+        with mock.patch.object(self.tools.desk, "_clock", lambda: time.time() + 86_400):
+            self.tools.desk._forget_old()  # pyright: ignore[reportPrivateUsage]
+        listed = (await self.tabs())["default"]["handed"]
+        self.assertEqual((listed["person_has_it"], listed["idle_minutes"]), (False, 5))
+        # Listing only looks: the page's dialogs and windows are still the person's.
+        self.assertEqual((page.accept_dialogs, page.close_new_tabs), handling)
+        await self.run_steps({"do": "read", "selector": "h1", "format": "text"}, tab="handed")
+        self.assertEqual((page.accept_dialogs, page.close_new_tabs), (True, True))
+
+    async def test_a_window_is_not_idle_while_a_person_has_the_tab_that_opened_it(self) -> None:
+        self.close_afterwards("signin", "signin-popup")
+        opened = await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="signin",
+        )
+        self.assertEqual(opened["steps"][1]["new_tab"]["tab"], "signin-popup")
+        await self.call(
+            "human_request",
+            {"kind": "authenticate", "instructions": "Log in.", "tab": "signin"},
+        )
+        self.aged("signin-popup", 10)
+        listed = (await self.tabs())["default"]["signin-popup"]
+        self.assertEqual((listed["person_has_it"], listed["idle_minutes"]), (False, 0))
+        # It was in use until the person finished, and counts from then on.
+        await self.finish(self.handoff_id(), "done", "Logged in.")
+        self.assertEqual((await self.tabs())["default"]["signin-popup"]["idle_minutes"], 0)
+        self.aged("signin-popup", 3)
+        self.assertEqual((await self.tabs())["default"]["signin-popup"]["idle_minutes"], 3)
+
+    async def test_a_tab_is_not_idle_while_its_request_is_ending(self) -> None:
+        self.close_afterwards("ending")
+        await self.run_steps({"do": "goto", "url": self.site.page("form.html")}, tab="ending")
+        await self.call(
+            "human_request",
+            {"kind": "authenticate", "instructions": "Log in.", "tab": "ending"},
+        )
+        self.aged("ending", 10)
+        stop, stopping, go_on = Takeover.stop, asyncio.Event(), asyncio.Event()
+
+        async def held_up(takeover: Takeover) -> None:
+            stopping.set()
+            await go_on.wait()
+            await stop(takeover)
+
+        with mock.patch.object(Takeover, "stop", held_up):
+            finishing = asyncio.create_task(self.finish(self.handoff_id(), "done", ""))
+            await stopping.wait()
+            listed = (await self.tabs())["default"]["ending"]
+            go_on.set()
+            await finishing
+        self.assertEqual(listed["idle_minutes"], 0)
+
+    async def test_a_window_left_open_is_not_mixed_up_with_a_new_tab_of_its_openers_name(
+        self,
+    ) -> None:
+        self.close_afterwards("named", "named-popup")
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="named",
+        )
+        await self.close_tabs("named")
+        await self.run_steps({"do": "goto", "url": self.site.page("form.html")}, tab="named")
+        self.aged("named-popup", 10)
+        await self.call(
+            "human_request",
+            {"kind": "authenticate", "instructions": "Log in.", "tab": "named"},
+        )
+        self.assertEqual((await self.tabs())["default"]["named-popup"]["idle_minutes"], 10)
+        await self.finish(self.handoff_id(), "done", "Logged in.")
+        self.assertEqual((await self.tabs())["default"]["named-popup"]["idle_minutes"], 10)
+
+    async def test_a_window_that_closed_itself_unused_leaves_nothing_behind(self) -> None:
+        self.close_afterwards("opener")
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="opener",
+        )
+        states = self.tools._tabs  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(("default", "opener-popup"), states)
+        page = self.tools.browser.tabs["opener-popup"]
+        await page.session.connection.send(
+            "Target.closeTarget", {"targetId": page.session.target_id}
+        )
+        while "opener-popup" in self.tools.browser.tabs:
+            await asyncio.sleep(0.01)
+        await self.run_steps({"do": "read", "selector": "h1", "format": "text"}, tab="opener")
+        self.assertNotIn(("default", "opener-popup"), states)
+
+    async def test_a_closed_tab_leaves_nothing_behind(self) -> None:
+        self.close_afterwards("keeps")
+        await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab="keeps")
+        before = set(self.tools._tabs)  # pyright: ignore[reportPrivateUsage]
+        await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab="passing")
+        await self.close_tabs("passing", "never-opened")
+        self.assertEqual(set(self.tools._tabs), before)  # pyright: ignore[reportPrivateUsage]
+
+    async def test_reading_the_memory_holds_up_nothing_else(self) -> None:
+        self.close_afterwards("moving")
+        await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab="moving")
+
+        def slowly(groups: Collection[int]) -> dict[int, int]:
+            time.sleep(1.0)
+            return {group: 7 for group in groups}
+
+        with mock.patch("adam.agent_tools.memory_of_groups", slowly):
+            listing = asyncio.create_task(self.call("browser_tabs", {}))
+            longest, last = 0.0, time.monotonic()
+            while not listing.done():
+                await asyncio.sleep(0.01)
+                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+        self.assertEqual((await listing)[0]["profiles"][0]["memory_mb"], 7)
+        self.assertLess(longest, 0.5)
+
+    async def test_listing_the_tabs_sends_nothing_to_their_pages(self) -> None:
+        self.close_afterwards("quiet", "hung")
+        for tab in ("quiet", "hung"):
+            await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab=tab)
+        await self.run_steps(
+            {"do": "evaluate", "expression": "void setTimeout(() => { for (;;); }, 200)"}, tab="hung"
+        )
+        await asyncio.sleep(0.4)
+        sent: list[tuple[str, str | None]] = []
+        send = Connection.send
+
+        async def noted(
+            connection: Connection, method: str, *arguments: Any, **options: Any
+        ) -> dict[str, Any]:
+            session = options.get("session_id") or (arguments[1] if len(arguments) > 1 else None)
+            sent.append((method, session))
+            return await send(connection, method, *arguments, **options)
+
+        began = time.monotonic()
+        with mock.patch.object(Connection, "send", noted):
+            listed = (await self.tabs())["default"]
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertEqual(set(sent), {("Target.getTargetInfo", None)})
+        # A page that hangs is listed like any other.
+        for tab in ("quiet", "hung"):
+            self.assertEqual(listed[tab]["url"], self.site.page("list.html"))
+            self.assertEqual(listed[tab]["title"], "Fixture: List")
+
+    async def test_the_list_says_what_a_running_browser_takes(self) -> None:
+        self.close_afterwards("big")
+        await self.run_steps({"do": "goto", "url": self.site.page("list.html")}, tab="big")
+        profile = (await self.call("browser_tabs", {}))[0]["profiles"][0]
+        if not sys.platform.startswith("linux"):
+            self.assertNotIn("memory_mb", profile)
+            return
+        await self.run_steps(
+            {"do": "evaluate", "expression": "(self.kept = new Uint8Array(200e6).fill(1)).length"},
+            tab="big",
+        )
+        after = (await self.call("browser_tabs", {}))[0]["profiles"][0]
+        self.assertGreater(after["memory_mb"], profile["memory_mb"] + 100)
 
     async def test_a_tab_name_must_be_plain(self) -> None:
         for name in ("Main", "a b", "../x", "", 3):
