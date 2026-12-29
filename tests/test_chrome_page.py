@@ -1896,7 +1896,8 @@ class ScreenshotTests(BrowserCase):
 
     async def test_the_visible_part_of_the_page(self) -> None:
         await self.page.goto(data_page(BOXES_PAGE))
-        picture = await self.page.screenshot()
+        picture, whole = await self.page.screenshot()
+        self.assertTrue(whole)
         self.assertTrue(picture.startswith(PNG_SIGNATURE))
         width, height = await self.page.evaluate("[innerWidth, innerHeight]")
         scale = await self.scale()
@@ -1906,22 +1907,40 @@ class ScreenshotTests(BrowserCase):
             png_pixel(picture, round(400 * scale), round(300 * scale)), (255, 255, 255)
         )
 
-    async def test_the_whole_page(self) -> None:
+    async def test_the_page_is_not_told_of_a_picture(self) -> None:
+        """For a picture beyond the window Chrome resizes the view, which the page hears."""
         await self.page.goto(data_page(BOXES_PAGE))
-        picture = await self.page.screenshot(full_page=True)
+        await self.page.evaluate(
+            """(() => {
+              const log = document.documentElement.dataset;
+              log.heard = '';
+              const hear = (event) => { log.heard += event.type + ' '; };
+              for (const type of ['resize', 'blur', 'focus']) addEventListener(type, hear);
+              visualViewport.addEventListener('resize', hear);
+              matchMedia(`(height: ${innerHeight}px)`).addEventListener('change', hear);
+            })()"""
+        )
+        for selector in (None, "#red", "#blue", "body"):
+            with self.subTest(selector):
+                await self.page.screenshot(selector)
+                await asyncio.sleep(0.2)
+                heard = await self.page.evaluate("document.documentElement.dataset.heard")
+                self.assertEqual(heard, "")
+
+    async def test_an_element_larger_than_the_window_is_cut_to_it(self) -> None:
+        await self.page.goto(data_page(BOXES_PAGE))
+        picture, whole = await self.page.screenshot("#blue")
+        self.assertTrue(whole)
+        await self.page.evaluate("void(document.getElementById('blue').style.height = '1800px')")
+        picture, whole = await self.page.screenshot("#blue")
+        self.assertFalse(whole)
         scale = await self.scale()
         width, height = png_size(picture)
-        self.assertEqual(height, round(3000 * scale))
-        self.assertGreater(width, 1000)
-        self.assertEqual(png_pixel(picture, round(340 * scale), round(2020 * scale)), (0, 0, 255))
-        self.assertEqual(png_pixel(picture, round(100 * scale), round(100 * scale)), (255, 0, 0))
-        # Taking the picture leaves the page where it was.
-        self.assertEqual(await self.page.evaluate("scrollY"), 0)
-
-    async def test_the_whole_of_a_fixture_page(self) -> None:
-        await self.open("long.html")
-        picture = await self.page.screenshot(full_page=True)
-        self.assertEqual(png_size(picture)[1], round(6705 * await self.scale()))
+        window = await self.page.evaluate("innerHeight")
+        self.assertEqual(width, round(90 * scale))
+        self.assertAlmostEqual(height, window * scale, delta=2 * scale)
+        for y in (1, height // 2, height - 2):
+            self.assertEqual(png_pixel(picture, width // 2, y), (0, 0, 255))
 
     async def test_one_element(self) -> None:
         await self.page.goto(data_page(BOXES_PAGE))
@@ -1931,7 +1950,8 @@ class ScreenshotTests(BrowserCase):
             ("#blue", (90, 50), (0, 0, 255)),
         ):
             with self.subTest(selector=selector):
-                picture = await self.page.screenshot(selector=selector)
+                picture, whole = await self.page.screenshot(selector=selector)
+                self.assertTrue(whole)
                 self.assertTrue(picture.startswith(PNG_SIGNATURE))
                 width, height = png_size(picture)
                 self.assertEqual((width, height), (round(size[0] * scale), round(size[1] * scale)))
@@ -1940,7 +1960,7 @@ class ScreenshotTests(BrowserCase):
 
     async def test_an_element_of_a_fixture_page(self) -> None:
         await self.open("events.html")
-        picture = await self.page.screenshot(selector="#target")
+        picture, _ = await self.page.screenshot(selector="#target")
         scale = await self.scale()
         self.assertEqual(png_size(picture), (round(480 * scale), round(200 * scale)))
 
@@ -1950,7 +1970,6 @@ class ScreenshotTests(BrowserCase):
         self.assertIn('"#green"', message)
         message = await self.failure(self.page.screenshot(selector="#none"), "NOT_VISIBLE")
         self.assertIn('"#none"', message)
-        await self.failure(self.page.screenshot(full_page=True, selector="#red"), "INVALID")
 
 
 class SnapshotTests(BrowserCase):

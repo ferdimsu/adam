@@ -742,7 +742,7 @@ class AgentTools:
         if state is None or state.holder is None:
             return False
         handoff = self.desk.get(self._requests[state.holder].handoff_id)
-        return handoff is not None and handoff.status in _OPEN
+        return handoff is not None and self.desk.holds(handoff.id)
 
     def _person_finished(self, handoff: Handoff) -> None:
         """A request ended: its tab, and the windows its page opened, were in use until now."""
@@ -978,14 +978,18 @@ class AgentTools:
             ) from None
         except TimeoutError:
             handoff = self.desk.get(request.handoff_id)
-            if handoff is not None and handoff.status in _OPEN:
-                present = " They have the page open now." if handoff.status == "active" else ""
+            if handoff is not None and self.desk.holds(handoff.id):
+                standing = "The person has not finished yet."
+                if handoff.status == "active":
+                    standing += " They have the page open now."
+                elif handoff.status not in _OPEN:
+                    standing = "The request has ended, and its tab is just being given back."
                 return ToolResult(
                     {
                         "id": reference,
                         "status": "waiting",
-                        "message": f"The person has not finished yet.{present} Call "
-                        f"human_wait with id {reference!r} to keep waiting.",
+                        "message": f"{standing} Call human_wait with id {reference!r} "
+                        "to keep waiting.",
                     }
                 )
             if handoff is None:
@@ -1023,7 +1027,7 @@ class AgentTools:
         if reference is None:
             return
         handoff = self.desk.get(self._requests[reference].handoff_id)
-        if handoff is None or handoff.status not in _OPEN:
+        if handoff is None or not self.desk.holds(handoff.id):
             # It ended while nobody was waiting for it.
             self._release(reference)
             return

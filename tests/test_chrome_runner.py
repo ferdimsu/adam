@@ -249,7 +249,7 @@ class ScreenshotTests(RunnerCase):
                 self.goto("events.html"),
                 {"do": "screenshot", "name": "whole"},
                 {"do": "screenshot", "selector": "#target"},
-                {"do": "screenshot", "full_page": True, "name": "report.png"},
+                {"do": "screenshot", "name": "report.png"},
             ],
             save=save,
         )

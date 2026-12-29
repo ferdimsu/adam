@@ -13,12 +13,16 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from fixture_site import FixtureSite
 from test_chrome_page import CHROME, closed_port
 
-from adam.cli import main
+from adam.chrome.browser import ChromeBrowser
+from adam.cli import _stays_here, main  # pyright: ignore[reportPrivateUsage]
+from adam.config import load_config
 from adam.home import init_home
+from adam.proxies import Proxies
 
 
 class CheckTest(unittest.TestCase):
@@ -34,6 +38,7 @@ class CheckTest(unittest.TestCase):
         """What `adam check` prints about a fixture page, and what it warns of."""
         (self.home / "adam.toml").write_text(
             f'[browser]\nprofiles_dir = "{self.home.parent / "profiles"}"\n{settings}'
+            f'[proxies]\nfile = "{self.home.parent / "proxies.json"}"\n'
         )
         printed, warned = io.StringIO(), io.StringIO()
         with FixtureSite() as site:
@@ -48,11 +53,40 @@ class CheckTest(unittest.TestCase):
         for expected in ("adam: warning: headless = true", "HeadlessChrome", "virtual display"):
             self.assertIn(expected, warned)
 
+    def test_a_home_with_proxies_never_shows_a_site_its_own_address(self) -> None:
+        settings = "headless = true\n"
+        self.check(settings)
+        proxies = Proxies(load_config(self.home).proxies_file)
+        # Not the pool of whoever runs the tests.
+        self.assertEqual(proxies.path.parent, self.home.parent)
+        proxies.add(["http://proxy.test:8080"])
+        for url in ("https://example.test/", "http://192.0.2.1/", "http://127.0.0.1.example.test/"):
+            with self.subTest(url), mock.patch("adam.cli.ChromeBrowser") as browser:
+                with self.assertRaisesRegex(SystemExit, "own address"):
+                    main(["check", "--home", str(self.home), url])
+                browser.assert_not_called()
+        for url in ("DATA:text/html,x", "about:blank", "http://LOCALHOST:1/", "http://[::1]/"):
+            with self.subTest(url):
+                self.assertTrue(_stays_here(url))
+        # A page of this machine's own is still read, and leads nowhere else.
+        with mock.patch("adam.cli.ChromeBrowser", wraps=ChromeBrowser) as browser:
+            result, _ = self.check(settings)
+        self.assertIs(result["completed"], True)
+        options = browser.call_args.args[0]
+        self.assertEqual(options.proxy, "http://127.0.0.1:9")
+        # Link-local addresses too, which Chrome would reach around a proxy.
+        self.assertIn(
+            "--proxy-bypass-list=<-loopback>;localhost;*.localhost;127.0.0.0/8;[::1]",
+            options.extra_args,
+        )
+        self.assertEqual(proxies.assignments(), {})
+
     def test_check_can_hand_the_page_over_at_the_desks_own_address(self) -> None:
         port = closed_port()
         (self.home / "adam.toml").write_text(
             f'[browser]\nprofiles_dir = "{self.home.parent / "profiles"}"\nheadless = true\n'
             f"[handoff]\nport = {port}\n"
+            f'[proxies]\nfile = "{self.home.parent / "proxies.json"}"\n'
         )
         printed, warned = io.StringIO(), io.StringIO()
         failures: list[BaseException] = []

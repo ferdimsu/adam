@@ -378,6 +378,10 @@ type into a field that shows it.</p>
       case 'dialog': showDialog(message); break;
       case 'dialog_closed': $('dialog-prompt').hidden = true; break;
       case 'select': showSelect(message); break;
+      case 'select_closed': $('select-prompt').hidden = true; break;
+      case 'select_failed':
+        notice('Your choice was not made. The page may have changed the list: open it again.');
+        break;
       case 'end': close(message.status); break;
     }
   }
@@ -845,6 +849,7 @@ type into a field that shows it.</p>
     list.textContent = '';
     let group = '';
     (message.options || []).forEach((option, index) => {
+      if (option.hidden) return;
       if (option.group !== group) {
         group = option.group;
         if (group) {

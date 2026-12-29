@@ -206,6 +206,11 @@ class Desk:
         entry = self._find(handoff_id)
         return entry.handoff if entry is not None else None
 
+    def holds(self, handoff_id: str) -> bool:
+        """Whether a request still has its browser page: open, or not yet done giving it back."""
+        entry = self._find(handoff_id)
+        return entry is not None and not entry.finished.is_set()
+
     def link(self, handoff: Handoff) -> str:
         return f"{self._base_url}/handoff/{handoff.id}"
 
@@ -307,6 +312,11 @@ class Desk:
         handoff = entry.handoff
         handoff.status = status
         handoff.note = note.strip()[:NOTE_LIMIT_CHARS]
+        # To its end, even if whoever asked is gone: until then the page is not the agent's.
+        await completed(self._give_back(entry, status))
+
+    async def _give_back(self, entry: _Entry, status: str) -> None:
+        handoff = entry.handoff
         try:
             if self.on_ended is not None:
                 self.on_ended(handoff)
@@ -318,7 +328,8 @@ class Desk:
             # What a page was given stays until that page has gone; see `_keep`.
             entry.uploads.end()
             watcher = entry.watcher
-            if watcher is not None and watcher is not asyncio.current_task():
+            if watcher is not None:
+                # It may be what ends the request; the rest is done without it.
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
             entry.takeover = entry.watcher = None

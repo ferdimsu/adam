@@ -59,6 +59,14 @@ class _Client:
             await self.writer.wait_closed()
 
 
+def _length(head: bytes) -> int:
+    lines = head.decode().split("\r\n")
+    return next((int(line[15:]) for line in lines if line.startswith("Content-Length:")), 0)
+
+
+_OK = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"
+
+
 class ForwarderTest(unittest.IsolatedAsyncioTestCase):
     def fake(self, kind: str = "http", username: str = "", password: str = "") -> FakeProxy:
         fake = FakeProxy("upstream", kind=kind, username=username, password=password)
@@ -174,7 +182,253 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["request"], "GET /path?q=1 HTTP/1.1")
         self.assertNotIn("proxy-connection", entry["headers"])
         self.assertNotIn("proxy-authorization", entry["headers"])
-        self.assertEqual(entry["headers"]["connection"], "close")
+        # `Connection` where Chrome puts it, as from a browser with no proxy.
+        self.assertEqual(entry["headers"]["connection"], "keep-alive")
+
+    async def site(self, *answers: bytes | None, once: bool = False) -> tuple[Forwarder, list[list[bytes]]]:
+        """A forwarder to a SOCKS5 proxy with a site behind it that keeps its connections.
+
+        Each request gets the next of `answers`; None hangs up instead, and
+        `once` hangs up after the first. What arrived is recorded
+        by connection, ending with an empty entry when the client left.
+        """
+        waiting = list(answers)
+        connections: list[list[bytes]] = []
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readexactly(3)
+            writer.write(b"\x05\x00")
+            *_, length = await reader.readexactly(5)
+            await reader.readexactly(length + 2)
+            writer.write(b"\x05\x00\x00\x01" + bytes(6))
+            arrived: list[bytes] = []
+            connections.append(arrived)
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    arrived.append(head)
+                    if length := _length(head):
+                        arrived.append(await reader.readexactly(length))
+                    answer = waiting.pop(0)
+                    if answer is None:
+                        return
+                    writer.write(answer)
+                    if once:
+                        return
+            except (EOFError, OSError):
+                arrived.append(b"")
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        forwarder = Forwarder(Proxy("test", "socks5", "127.0.0.1", port, "", ""))
+        await forwarder.start()
+        self.addAsyncCleanup(forwarder.close)
+        return forwarder, connections
+
+    async def ended(self, forwarder: Forwarder) -> None:
+        async with asyncio.timeout(_SECONDS):
+            while forwarder._connections:  # pyright: ignore[reportPrivateUsage]
+                await asyncio.sleep(0.01)
+
+    async def test_a_site_sees_the_requests_as_from_chrome_itself(self) -> None:
+        """The same headers in the same places, and one connection for all of them."""
+        forwarder, connections = await self.site(_OK, _OK, _OK)
+        client = await self.client(forwarder)
+        for path in ("/a", "/b"):
+            client.writer.write(
+                f"GET http://example.test{path} HTTP/1.1\r\nHost: example.test\r\n"
+                "Proxy-Connection: keep-alive\r\nUser-Agent: test\r\nAccept: */*\r\n\r\n".encode()
+            )
+            self.assertEqual(await client.reader.readexactly(len(_OK)), _OK)
+        self.assertEqual(
+            connections,
+            [
+                [
+                    f"GET {path} HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive\r\n"
+                    "User-Agent: test\r\nAccept: */*\r\n\r\n".encode()
+                    for path in ("/a", "/b")
+                ]
+            ],
+        )
+        # Another site is another connection, and the first is given up.
+        client.writer.write(_plain("http://other.test/"))
+        self.assertEqual(await client.reader.readexactly(len(_OK)), _OK)
+        self.assertEqual(len(connections), 2)
+        await client.close()
+        await self.ended(forwarder)
+        await asyncio.sleep(0.05)
+        self.assertEqual([arrived[-1] for arrived in connections], [b"", b""])
+
+    async def test_early_words_of_a_site_are_passed_on(self) -> None:
+        early = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"
+        forwarder, _ = await self.site(early + _OK)
+        client = await self.client(forwarder)
+        client.writer.write(_plain("http://example.test/"))
+        self.assertEqual(await client.reader.readexactly(len(early + _OK)), early + _OK)
+
+    async def test_a_kept_connection_the_site_gives_up_ends_without_an_answer(self) -> None:
+        """Chrome then asks again on a new connection, as it does without a proxy."""
+        forwarder, _ = await self.site(_OK, None)
+        client = await self.client(forwarder)
+        client.writer.write(_plain("http://example.test/"))
+        await client.reader.readexactly(len(_OK))
+        client.writer.write(_plain("http://example.test/"))
+        self.assertEqual(await asyncio.wait_for(client.reader.read(), _SECONDS), b"")
+
+    async def test_a_site_is_left_when_chrome_stops_waiting_for_it(self) -> None:
+        forwarder, connections = await self.site(b"")
+        client = await self.client(forwarder)
+        client.writer.write(_plain("http://example.test/"))
+        async with asyncio.timeout(_SECONDS):
+            while not connections or not connections[0]:
+                await asyncio.sleep(0.01)
+        client.writer.transport.abort()
+        await self.ended(forwarder)
+        await asyncio.sleep(0.05)
+        self.assertEqual(connections[0][-1], b"")
+
+    async def test_a_body_is_passed_on_before_the_next_request(self) -> None:
+        forwarder, connections = await self.site(_OK, _OK)
+        client = await self.client(forwarder)
+        # A body that looks like a request must reach the site untouched.
+        body = _plain("http://example.test/inside") + b"x" * 40_000
+        client.writer.write(
+            b"POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await client.reader.readexactly(len(_OK))
+        client.writer.write(_plain("http://example.test/next"))
+        await client.reader.readexactly(len(_OK))
+        [arrived] = connections
+        self.assertEqual(arrived[1], body)
+        self.assertTrue(arrived[2].startswith(b"GET /next HTTP/1.1\r\n"), arrived[2])
+
+    async def test_a_body_cut_short_ends_the_connection_to_the_site(self) -> None:
+        forwarder, connections = await self.site(_OK)
+        client = await self.client(forwarder)
+        client.writer.write(
+            b"POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\n"
+            b"Content-Length: 100\r\n\r\nshort"
+        )
+        await client.writer.drain()
+        await client.close()
+        await self.ended(forwarder)
+        await asyncio.sleep(0.05)
+        self.assertEqual(connections[0][1:], [b""])
+
+    async def test_no_site_can_have_chrome_ask_for_a_proxy_login(self) -> None:
+        early = b"HTTP/1.1 103 Early Hints\r\nLink: " + b"x" * 300_000 + b"\r\n\r\n"
+        for size, first in ((10, b""), (100_000, b""), (300_000, b""), (10, early)):
+            with self.subTest(size=size, first=len(first)):
+                forwarder, _ = await self.site(
+                    first + b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic\r\nX: "
+                    + b"x" * size
+                    + b"\r\n\r\n",
+                    once=True,
+                )
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                self.assertEqual(await asyncio.wait_for(client.reader.read(), _SECONDS), b"")
+
+    async def test_no_odd_answer_has_chrome_ask_for_a_proxy_login(self) -> None:
+        login = b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic\r\n\r\n"
+        for sent in (
+            login[:-2],
+            login.replace(b"\r\n", b"\n"),
+            login.replace(b" 407", b"  407"),
+            login.replace(b"HTTP/1.1", b"http/1.0"),
+            login.replace(b"407 Login", b"407"),
+            b"\r\n" + login,
+            b"\n\n" + login,
+            b"\r\n\r\n" + login,
+            b"HTTP/1.1 103 Early\nLink: </a.css>\n\n" + login,
+            b"http/1.1 103 Early\r\n\r\n" + login,
+        ):
+            with self.subTest(sent):
+                forwarder, _ = await self.site(sent, once=True)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                answer = await asyncio.wait_for(client.reader.read(), _SECONDS)
+                self.assertNotIn(b"407", answer)
+
+    async def test_an_answer_with_bare_line_ends_does_not_wait_for_the_site_to_hang_up(
+        self,
+    ) -> None:
+        for sent in (
+            b"HTTP/1.1 200 OK\nContent-Length: 2\n\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\n\nok",
+        ):
+            with self.subTest(sent):
+                forwarder, _ = await self.site(sent)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                answer = await asyncio.wait_for(client.reader.readexactly(len(sent)), _SECONDS)
+                self.assertEqual(answer, sent)
+
+    async def test_what_follows_an_early_answer_with_bare_line_ends_arrives(self) -> None:
+        sent = (
+            b"HTTP/1.1 103 Early\nLink: </a.css>\n\n"
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        )
+        forwarder, _ = await self.site(sent)
+        client = await self.client(forwarder)
+        client.writer.write(_plain("http://example.test/"))
+        answer = await asyncio.wait_for(client.reader.readexactly(len(sent)), _SECONDS)
+        self.assertEqual(answer, sent)
+
+    async def test_a_header_for_proxies_goes_from_odd_answers_too(self) -> None:
+        for start, end in ((b"\r\n", b"\r\n"), (b"", b"\n")):
+            with self.subTest(start=start, end=end):
+                lines = [b"HTTP/1.1 200 OK", b"Proxy-Connection: close", b"Content-Length: 2"]
+                forwarder, _ = await self.site(start + end.join([*lines, b"", b"ok"]), once=True)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                self.assertEqual(
+                    await asyncio.wait_for(client.reader.read(), _SECONDS),
+                    start + end.join([lines[0], lines[2], b"", b"ok"]),
+                )
+
+    async def test_mixed_line_ends_take_no_other_header_along(self) -> None:
+        for headers, left in (
+            (b"X: 1\nProxy-Connection: close\r\nContent-Length: 2", b"X: 1\nContent-Length: 2"),
+            (b"Proxy-Connection: close\nContent-Length: 2", b"Content-Length: 2"),
+        ):
+            with self.subTest(headers):
+                start, end = b"HTTP/1.1 200 OK\r\n", b"\r\n\r\nok"
+                forwarder, _ = await self.site(start + headers + end, once=True)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                self.assertEqual(
+                    await asyncio.wait_for(client.reader.read(), _SECONDS), start + left + end
+                )
+
+    async def test_an_answer_that_only_speaks_of_407_arrives(self) -> None:
+        for header in (
+            b"Http-Time: 407ms",
+            b"X-HTTP-Status: 407",
+            b"HTTP-Request-Id: 407-bc4c",
+            b"X-Upstream: HTTP/1.1 407 Login",
+        ):
+            with self.subTest(header):
+                sent = b"HTTP/1.1 200 OK\r\n" + header + b"\r\nContent-Length: 2\r\n\r\nok"
+                forwarder, _ = await self.site(sent, once=True)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                self.assertEqual(await asyncio.wait_for(client.reader.read(), _SECONDS), sent)
+
+    async def test_what_is_wrong_with_an_answer_is_left_to_chrome(self) -> None:
+        """An answer made up by the forwarder would tell a site's scripts of it."""
+        early = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"
+        for sent in (b"", early, b"HTTP/1.1 200 O", b"what is this\r\n\r\n"):
+            with self.subTest(sent):
+                forwarder, _ = await self.site(sent, once=True)
+                client = await self.client(forwarder)
+                client.writer.write(_plain("http://example.test/"))
+                self.assertEqual(await asyncio.wait_for(client.reader.read(), _SECONDS), sent)
 
     async def test_a_plain_request_goes_to_port_80_or_the_one_it_names(self) -> None:
         for kind in ("http", "socks5"):

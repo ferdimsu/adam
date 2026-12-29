@@ -354,7 +354,7 @@ class RestartTests(ChromeBrowserCase):
         self.assertEqual(await self.text(behind, "#message"), "Clicked")
         state = await behind.evaluate("[document.visibilityState, document.hasFocus()]")
         self.assertEqual(state, ["visible", True])
-        self.assertTrue((await behind.screenshot()).startswith(b"\x89PNG"))
+        self.assertTrue((await behind.screenshot()).png.startswith(b"\x89PNG"))
 
     async def test_a_tab_behind_another_takes_typing_like_the_one_in_front(self) -> None:
         browser = self.browser()
