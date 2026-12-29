@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import cdp
-from .cdp import CDPError, Connection, Session
+from .cdp import CDPError, Connection, ConnectionClosed, Session
 from .display import park_pointer
 
 CHROME_VARIABLE = "ADAM_CHROME"
@@ -130,8 +130,9 @@ class Chrome:
         self.connection = connection
         self._process = process
         self._page: Session | None = None
-        self._closed = False
-        connection.subscribe(self._forget_closed_page)
+        # The tabs whose page crashed, until they are gone (see `give_up`).
+        self._crashed: set[str] = set()
+        self._closing: asyncio.Task[None] | None = None
 
     @classmethod
     async def launch(cls, options: ChromeOptions) -> Chrome:
@@ -181,20 +182,50 @@ class Chrome:
             )
 
     async def page(self) -> Session:
-        """The browser's page, attached; creates one if none exists."""
-        if self._page is None:
-            targets = (await self.connection.send("Target.getTargets"))["targetInfos"]
-            pages = [target["targetId"] for target in targets if target["type"] == "page"]
-            if not pages:
-                created = await self.connection.send("Target.createTarget", {"url": "about:blank"})
-                pages = [created["targetId"]]
-            self._page = await self.connection.attach(pages[0])
+        """The page the browser started with, attached; a new one once that has gone.
+
+        Never another tab that is open by then: it may be one a person opened.
+        """
+        if self._page is None and (tabs := await self._tabs()):
+            self._page = await self.connection.attach(tabs[0])
+        elif self._page is None or self._page.closed:
+            self._page = await self.new_page()
         return self._page
+
+    async def _tabs(self) -> list[str]:
+        targets = (await self.connection.send("Target.getTargets"))["targetInfos"]
+        return [target["targetId"] for target in targets if target["type"] == "page"]
 
     async def new_page(self) -> Session:
         """One more tab in the browser's window, attached."""
         created = await self.connection.send("Target.createTarget", {"url": "about:blank"})
         return await self.connection.attach(created["targetId"])
+
+    def give_up(self, crashed: Session) -> None:
+        """Have `close_crashed` close the tab of a crashed page."""
+        self._crashed.add(crashed.target_id)
+
+    async def close_crashed(self) -> None:
+        """Close the tabs given up, unless there is no other: without a tab the browser quits."""
+        if not self._crashed:
+            return
+        try:
+            tabs = set(await self._tabs())
+        except ConnectionClosed:
+            raise
+        except (CDPError, TimeoutError):
+            return  # No reason to fail a call that is about another tab.
+        self._crashed &= tabs
+        if tabs == self._crashed:
+            return
+        for tab in self._crashed:
+            try:
+                await self.connection.send("Target.closeTarget", {"targetId": tab}, timeout=2.0)
+            except ConnectionClosed:
+                raise
+            except (CDPError, TimeoutError):
+                # It closed by itself meanwhile, or is tried again the next time.
+                pass
 
     @property
     def running(self) -> bool:
@@ -207,17 +238,27 @@ class Chrome:
         return self._process.pid
 
     async def close(self) -> None:
-        """Quit the browser and wait until it and its helper processes are gone."""
-        if self._closed:
-            return
-        self._closed = True
+        """Quit the browser and wait until it and its helper processes are gone.
+
+        Whoever calls this meanwhile waits for the same end. A caller that is
+        cancelled waits for it too, a few seconds at most: until then the
+        profile is in use, and nobody else would see to it.
+        """
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._quit())
+        await _to_its_end(self._closing)
+
+    async def _quit(self) -> None:
+        asked = False
         try:
             # Quitting from inside lets Chrome write the profile out and mark the
             # exit as clean, so the next start shows no "restore pages" prompt.
             asked = await self._ask_to_quit()
-            await self._process.stop(asked_to_quit=asked)
         finally:
-            await self.connection.close()
+            try:
+                await self._process.stop(asked_to_quit=asked)
+            finally:
+                await self.connection.close()
 
     async def _ask_to_quit(self) -> bool:
         if not self.running:
@@ -226,11 +267,18 @@ class Chrome:
             await self.connection.send("Browser.close", timeout=5.0)
         return True
 
-    def _forget_closed_page(self, method: str, params: dict[str, Any], _: str | None) -> None:
-        page = self._page
-        if method == "Target.detachedFromTarget" and page is not None:
-            if params.get("sessionId") == page.session_id:
-                self._page = None
+
+async def _to_its_end(task: asyncio.Task[None]) -> None:
+    """Wait for a task that others may wait for too, and be cancelled only once it is done."""
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled
+    task.result()
 
 
 def _take_no_core_dumps() -> None:

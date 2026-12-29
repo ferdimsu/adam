@@ -164,6 +164,14 @@ class ChromeBrowser:
             found.append(opener)
         return found
 
+    def family(self, page: Page) -> dict[str, Page]:
+        """The open tabs worked in one at a time with this page, itself included.
+
+        Those are the ones that opened one another, back to the first.
+        """
+        root = self._root(page)
+        return {name: other for name, other in self.tabs.items() if self._root(other) is root}
+
     @property
     def process_group(self) -> int | None:
         """The browser's process group, another one after each start; None while it is closed."""
@@ -197,22 +205,35 @@ class ChromeBrowser:
         if self._chrome is None:
             self._chrome = await Chrome.launch(self.options)
             self.generation += 1
+        for name, page in tuple(self._pages.items()):
+            if page.session.crashed:
+                self._forget(name)
         page = self._pages.get(tab)
         if page is not None and not page.session.closed:
+            await self._chrome.close_crashed()
             return page
-        # Never opened, or closed by hand since.
-        if page is not None:
-            page.close()
-            del self._pages[tab]
+        # Never opened, crashed, or closed by hand since.
+        self._forget(tab)
         if (opener := self._openers.get(tab)) is not None:
+            await self._chrome.close_crashed()
             raise TabClosed(tab, opener[0], restarted=opener[1] != self.generation)
         self._require_room()
-        # The first tab takes the page the browser starts with.
+        # The first tab takes the page the browser started with.
         first = not self._pages
         session = await (self._chrome.page() if first else self._chrome.new_page())
         viewport = await _viewport(session) or self.options.window_size
         self._pages[tab] = self._driver(tab, session, viewport)
+        await self._chrome.close_crashed()
         return self._pages[tab]
+
+    def _forget(self, tab: str) -> None:
+        """Let go of a tab that is gone; one that crashed is still to be closed."""
+        page = self._pages.pop(tab, None)
+        if page is None:
+            return
+        page.close()
+        if page.session.crashed and self._chrome is not None:
+            self._chrome.give_up(page.session)
 
     def _require_room(self) -> None:
         open_tabs = self.tabs
@@ -237,7 +258,7 @@ class ChromeBrowser:
 
     def _together(self, root: Page) -> list[Page]:
         """The open pages that `root` opened, and those they opened, and `root` itself."""
-        return [other for other in self.tabs.values() if self._root(other) is root]
+        return list(self.family(root).values())
 
     @contextlib.asynccontextmanager
     async def _turn(self, page: Page) -> AsyncGenerator[None]:
@@ -307,30 +328,51 @@ class ChromeBrowser:
             session = await self._chrome.connection.attach(target_id)
             name = self._unused_name(opener)
             opened_from = self._pages.get(opener)
-            # A window that showed a JavaScript dialog before it was attached to
-            # answers nothing until the dialog is gone, and no command can
-            # answer that dialog (Chrome 158): it would hang every
-            # call. Then the TimeoutError goes to the page, which closes it.
-            async with asyncio.timeout(_ADOPT_SECONDS):
-                viewport = await _viewport(session) or self.options.window_size
-                page = self._driver(name, session, viewport)
-                # It shares the focus with the page that opened it from the start.
-                await page.emulate_focus(False)
-                try:
-                    # Its dialogs and file choosers are answered before anyone acts in it.
-                    await page.start()
-                except BaseException:
-                    page.close()
-                    raise
-            if (left := self._pages.pop(name, None)) is not None:
-                left.close()
+            try:
+                page = await self._taken_up(name, session)
+            except BaseException:
+                if session.crashed:
+                    self._chrome.give_up(session)
+                elif not session.closed:
+                    # The window may stay open for a person, without what was begun here.
+                    with contextlib.suppress(CDPError, TimeoutError):
+                        await session.connection.send(
+                            "Target.detachFromTarget",
+                            {"sessionId": session.session_id},
+                            timeout=2.0,
+                        )
+                raise
+            self._forget(name)
             self._pages[name] = page
             self._openers[name] = (opener, self.generation)
             if opened_from is not None:
                 self._opened_from[page] = opened_from
+                # An action since the window opened may have told that page once
+                # more that it has the focus, before the window counted.
+                with contextlib.suppress(CDPError, TimeoutError):
+                    await opened_from.emulate_focus(False)
         if self._on_opened is not None:
             self._on_opened(name)
         return name
+
+    async def _taken_up(self, name: str, session: Session) -> Page:
+        """The page of a window that was opened from another, ready to be acted in."""
+        # A window that showed a JavaScript dialog before it was attached to
+        # answers nothing until the dialog is gone, and no command can
+        # answer that dialog (Chrome 158): it would hang every
+        # call. Then the TimeoutError goes to the page, which closes it.
+        async with asyncio.timeout(_ADOPT_SECONDS):
+            viewport = await _viewport(session) or self.options.window_size
+            page = self._driver(name, session, viewport)
+            # It shares the focus with the page that opened it from the start.
+            await page.emulate_focus(False)
+            try:
+                # Its dialogs and file choosers are answered before anyone acts in it.
+                await page.start()
+            except BaseException:
+                page.close()
+                raise
+        return page
 
     def _unused_name(self, opener: str) -> str:
         """`opener-popup`, numbered when that is taken, cut to the length a name may have."""
@@ -350,21 +392,22 @@ class ChromeBrowser:
         async with self._lock:
             # Its name is free from now on, for a tab of any kind.
             self._openers.pop(tab, None)
-            page = self._pages.pop(tab, None)
-            if page is None:
+            page = self._pages.get(tab)
+            if page is None or self._chrome is None:
                 return False
             was_open = self.is_open and not page.session.closed
-            page.close()
-            if not self.tabs:
-                await self._discard()
-            elif was_open:
-                assert self._chrome is not None
-                try:
+            self._forget(tab)
+            try:
+                if not self.tabs:
+                    await self._discard()
+                elif was_open:
                     await self._chrome.connection.send(
                         "Target.closeTarget", {"targetId": page.session.target_id}
                     )
-                except ConnectionClosed:
-                    await self._discard()
+                else:
+                    await self._chrome.close_crashed()
+            except ConnectionClosed:
+                await self._discard()
             return was_open
 
     async def close(self) -> None:

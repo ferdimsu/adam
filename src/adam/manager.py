@@ -142,9 +142,10 @@ def gate(
                 seconds=config.timeout_minutes * 60,
                 environment=sign_in(folder, loop.credentials),
             )
-            decision = parse(answer.text)
+            # Paid for, whatever it says.
             if answer.usd is not None:
                 record["usd"] = round(answer.usd, 4)
+            decision = parse(answer.text)
         except Exception as error:  # noqa: BLE001 - the agent must be able to stop
             record.update(decision="rest", error=str(error) or type(error).__name__)
         else:
@@ -382,7 +383,9 @@ def parse(text: str) -> Decision:
 def decisions(folder: Path) -> list[dict[str, Any]]:
     """Every decision recorded so far, oldest first."""
     try:
-        lines = (folder / DECISIONS).read_text().splitlines()
+        # One damaged character costs its line, not the gate. And a line ends
+        # at a line feed only: JSON may hold the other characters that end one.
+        lines = (folder / DECISIONS).read_text("utf-8", "replace").split("\n")
     except FileNotFoundError:
         return []
     found: list[dict[str, Any]] = []

@@ -23,6 +23,7 @@ from adam.cli import main
 from adam.config import ConfigError, ManagerConfig, load_config, load_manager_config
 from adam.home import init_home
 from adam.loops import Answer, ClaudeCode, Codex, Gate, StopEvent, claude_code, codex
+from adam.loops import transcript as reading
 from adam.loops.transcript import TRANSCRIPT_TAIL, WORK_CHARS
 from adam.manager import (
     ADAM_WAKE_NOTE,
@@ -237,6 +238,18 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(self.decide(loop, now=NOW + timedelta(minutes=5)), "")
         self.assertEqual(len(loop.questions), 1)
 
+    def test_a_damaged_record_costs_no_more_than_itself(self) -> None:
+        folder = self.root / "decisions"
+        folder.mkdir()
+        told = {"at": "2026-12-02T09:00:00+00:00", "message": "one\u2028two\u0085three"}
+        with (folder / DECISIONS).open("wb") as file:
+            file.write(json.dumps(told, ensure_ascii=False).encode() + b"\n")
+            file.write(b'{"message": "cut \xe6\x97"}\n{"half\n')
+            file.write(json.dumps({"asked": True}).encode() + b"\r\n")
+        self.assertEqual(
+            decisions(folder), [told, {"message": "cut \ufffd"}, {"asked": True}]
+        )
+
     def test_an_agent_told_to_set_a_wakeup_is_told_once(self) -> None:
         # A person told it to start nothing more: it stops again without a wake-up.
         again = StopEvent(last_message="Still stopped, as you asked.", recent_work="", held=True)
@@ -318,6 +331,12 @@ class ManagerTest(unittest.TestCase):
                 self.assertTrue(record["error"])
                 # ...but not without something that wakes it.
                 self.assertEqual(self.decide(FakeLoop(ALONE, answer)), f"GO ON: {WAKE_NOTE}")
+
+    def test_an_answer_that_makes_no_sense_is_recorded_with_what_it_cost(self) -> None:
+        self.assertEqual(self.decide(FakeLoop(WAITING, "no decision at all")), "")
+        [record] = self.recorded()
+        self.assertEqual((record["decision"], record["usd"]), ("rest", 0.0123))
+        self.assertIn("error", record)
 
     def test_a_stop_the_loop_described_badly_lets_the_agent_stop(self) -> None:
         loop = FakeLoop(WAITING, work("never asked"))
@@ -699,6 +718,36 @@ class ClaudeCodeGateTest(unittest.TestCase):
         self.assertTrue(work.endswith("Adam: step 199"))
         self.assertNotIn("11-29", work)
         self.assertEqual(claude_code.recent_work(self.root / "missing.jsonl"), "")
+
+    def test_screenshots_do_not_push_the_recent_work_out_of_sight(self) -> None:
+        transcript = self.root / "pictures.jsonl"
+        picture = {"type": "image", "source": {"type": "base64", "data": "A" * 700_000}}
+        with transcript.open("w") as file:
+            for number in range(12):
+                file.write(entry("assistant", f"look {number}") + "\n")
+                file.write(entry("user", [{"type": "tool_result", "content": [picture]}]) + "\n")
+        work = claude_code.recent_work(transcript)
+        self.assertEqual(
+            [line[-2:].strip() for line in work.splitlines() if "look" in line],
+            [str(number) for number in range(12)],
+        )
+
+    def test_a_transcript_is_read_from_its_end_line_by_line(self) -> None:
+        transcript = self.root / "edges.jsonl"
+        lines = [entry("assistant", f"n{number} \u2028 \u65e5\u672c") for number in range(40)]
+        whole = "\n".join(lines).encode()
+        transcript.write_bytes(whole + b"\n")
+        everything = [f"[09:15] Adam: n{number} \u65e5\u672c" for number in range(40)]
+        for chunk in (1, 7, 100, len(whole) + 1):
+            with self.subTest(chunk=chunk), mock.patch.object(reading, "_CHUNK", chunk):
+                self.assertEqual(claude_code.recent_work(transcript).splitlines(), everything)
+        # Where the part that is read begins with a line, that line counts; cut, it does not.
+        last_two = len("\n".join(lines[-2:]).encode()) + 1
+        for tail, kept in ((last_two, 2), (last_two - 1, 1), (last_two + 1, 2)):
+            with self.subTest(tail=tail), mock.patch.object(reading, "TRANSCRIPT_TAIL", tail):
+                self.assertEqual(
+                    claude_code.recent_work(transcript).splitlines(), everything[-kept:]
+                )
 
     def test_the_answer_blocks_the_stop_with_the_work_or_says_nothing(self) -> None:
         self.assertEqual(claude_code.answer_stop(None), "")

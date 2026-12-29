@@ -6,15 +6,17 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fixture_site import FixtureSite
 from test_chrome_page import CHROME, browsers_on
 
 from adam.chrome.browser import ChromeBrowser, InputStream, TabLimit
-from adam.chrome.cdp import CDPError, ConnectionClosed
+from adam.chrome.cdp import CDPError, ConnectionClosed, TargetClosed
 from adam.chrome.human import HumanInput, Point
 from adam.chrome.launcher import ChromeOptions
 from adam.chrome.page import Page, PageError
@@ -323,6 +325,154 @@ class RestartTests(ChromeBrowserCase):
         await replacement.goto(self.site.page("index.html"))
         await replacement.click("#change")
         self.assertEqual(await self.text(replacement, "#message"), "Clicked")
+
+    async def crash(self, page: Page) -> None:
+        with self.assertRaises(TargetClosed):
+            async with asyncio.timeout(10):
+                await page.session.send("Page.crash")
+
+    async def targets(self, page: Page) -> list[str]:
+        found = (await page.session.connection.send("Target.getTargets"))["targetInfos"]
+        return sorted(target["targetId"] for target in found if target["type"] == "page")
+
+    async def test_a_crashed_page_is_noticed_at_once_and_replaced(self) -> None:
+        browser = self.browser()
+        page = await browser.page()
+        await page.goto(self.site.page("index.html"))
+        await self.crash(page)
+        self.assertEqual(browser.tabs, {})
+        started = time.monotonic()
+        with self.assertRaises(TargetClosed):
+            await page.click("#change")
+        self.assertLess(time.monotonic() - started, 5)
+
+        # In the same browser, and nothing is left of the crashed tab.
+        replacement = await browser.page()
+        self.assertEqual(browser.generation, 1)
+        await replacement.goto(self.site.page("index.html"))
+        await replacement.click("#change")
+        self.assertEqual(await self.text(replacement, "#message"), "Clicked")
+        self.assertEqual(await self.targets(replacement), [replacement.session.target_id])
+
+    async def test_a_crash_leaves_the_other_tabs_alone(self) -> None:
+        browser = self.browser()
+        main, second = await browser.page(), await browser.page("second")
+        await main.goto(self.site.page("index.html"))
+        await self.crash(second)
+        # The next use of any tab closes the crashed one.
+        self.assertIs(await browser.page(), main)
+        await main.click("#change")
+        self.assertEqual(await self.text(main, "#message"), "Clicked")
+        await self.become(main, [main.session.target_id])
+        self.assertIsNot(await browser.page("second"), second)
+
+    async def test_a_crashed_tab_is_closed_by_name_too(self) -> None:
+        browser = self.browser()
+        main, second = await browser.page(), await browser.page("second")
+        await self.crash(second)
+        self.assertIs(await browser.close_tab("second"), False)
+        await self.become(main, [main.session.target_id])
+        self.assertTrue(browser.is_open)
+
+    async def test_a_crashed_tab_that_would_not_close_is_tried_again(self) -> None:
+        browser = self.browser()
+        main, second = await browser.page(), await browser.page("second")
+        await self.crash(second)
+        connection, asked = main.session.connection, 0
+        send = connection.send
+
+        async def not_at_first(method: str, *arguments: Any, **options: Any) -> dict[str, Any]:
+            nonlocal asked
+            if method == "Target.closeTarget":
+                asked += 1
+                if asked == 1:
+                    raise TimeoutError
+            return await send(method, *arguments, **options)
+
+        with mock.patch.object(connection, "send", not_at_first):
+            self.assertIs(await browser.page(), main)
+            self.assertEqual(len(await self.targets(main)), 2)
+            self.assertIs(await browser.page(), main)
+        await self.become(main, [main.session.target_id])
+
+    async def test_a_browser_that_does_not_list_its_tabs_fails_no_other_tab(self) -> None:
+        browser = self.browser()
+        main, second = await browser.page(), await browser.page("second")
+        await self.crash(second)
+        connection = main.session.connection
+        send = connection.send
+
+        async def lists_nothing(method: str, *arguments: Any, **options: Any) -> dict[str, Any]:
+            if method == "Target.getTargets":
+                raise TimeoutError
+            return await send(method, *arguments, **options)
+
+        with mock.patch.object(connection, "send", lists_nothing):
+            self.assertIs(await browser.page(), main)
+        self.assertIs(await browser.page(), main)
+        await self.become(main, [main.session.target_id])
+
+    async def test_a_window_that_crashes_while_it_is_taken_up_is_closed(self) -> None:
+        browser = self.browser()
+        main = await browser.page()
+        await main.goto(self.site.page("index.html"))
+
+        async def crash(page: Page) -> None:
+            await page.session.send("Page.crash")
+
+        with mock.patch.object(Page, "start", crash):
+            await main.click("#link-new-tab")
+        self.assertIs(await browser.page(), main)
+        await self.become(main, [main.session.target_id])
+
+    async def test_a_window_that_was_not_taken_up_is_let_go_of(self) -> None:
+        browser = self.browser()
+        main = await browser.page()
+        await main.goto(self.site.page("index.html"))
+        connection, sessions = main.session.connection, list[Any]()
+        attach = connection.attach
+
+        async def remembered(target_id: str) -> Any:
+            sessions.append(await attach(target_id))
+            return sessions[-1]
+
+        async def hangs(page: Page) -> None:
+            await page.session.send("Page.enable")
+            raise TimeoutError
+
+        with (
+            mock.patch.object(connection, "attach", remembered),
+            mock.patch.object(Page, "start", hangs),
+            mock.patch.object(Page, "_close_target", mock.AsyncMock()),
+        ):
+            await main.click("#link-new-tab")
+        self.assertEqual(len(await self.targets(main)), 2)
+        with self.assertRaises(CDPError):
+            await sessions[0].send("Page.enable")
+
+    async def test_closing_a_tab_that_is_not_there_closes_nothing(self) -> None:
+        browser = self.browser()
+        page = await browser.page()
+        connection = page.session.connection
+        await connection.send("Target.createTarget", {"url": self.site.page("list.html")})
+        await self.crash(page)
+        self.assertIs(await browser.close_tab("nobody"), False)
+        self.assertTrue(browser.is_open)
+
+    async def test_a_window_nobody_named_does_not_replace_a_crashed_page(self) -> None:
+        browser = self.browser()
+        page = await browser.page()
+        connection = page.session.connection
+        left = await connection.send("Target.createTarget", {"url": self.site.page("list.html")})
+        await self.crash(page)
+        replacement = await browser.page()
+        self.assertNotIn(replacement.session.target_id, (left["targetId"], page.session.target_id))
+        await self.become(replacement, sorted([left["targetId"], replacement.session.target_id]))
+
+    async def become(self, page: Page, targets: list[str]) -> None:
+        async with asyncio.timeout(5):
+            while await self.targets(page) != targets:
+                await asyncio.sleep(0.02)
 
     async def test_named_tabs_keep_their_own_pages_and_work_at_the_same_time(self) -> None:
         browser = self.browser()

@@ -54,6 +54,9 @@ _NAVIGATION_SECONDS = 30.0
 _REQUEST_SECONDS = 2.0
 # For a tab the page opened to appear, and to be gone again once closed.
 _NEW_TAB_SECONDS = 1.0
+# For how long after an action's input a window that opens is still taken for its
+# doing: as long as Chrome lets a page open windows on the strength of an input.
+_LATE_TAB_SECONDS = 5.0
 # What a tab can show. A window opened to an address of any other scheme, a link
 # to another program such as slack:, never shows a page.
 _PAGE_SCHEMES = frozenset({"http", "https", "about", "data", "blob", "file"})
@@ -127,6 +130,9 @@ _STUCK_NOTE = (
     "your operator which page does it."
 )
 _CLOSED_TAB_NOTE = "This opened a new tab, which was closed again."
+_MOVED_ON_NOTE = (
+    "The page moved on by itself as the text went in, so Enter was not pressed."
+)
 _NOT_RECEIVED = (
     "{doing} did not reach the page: the browser took the input, but the page received "
     "none of it. Do the step once more: the first input after the browser has started is "
@@ -705,15 +711,53 @@ _LIBRARY = r"""
       else wrap(el, '[', '](' + el.href + ')', w);
     };
 
-    const list = (el) => {
-      const lines = [];
-      let number = el.localName === 'ol' ? el.start : 0;
-      for (const item of el.children) {
-        if (item.localName !== 'li' || !item.checkVisibility()) continue;
-        const mark = plain ? '' : el.localName === 'ol' ? number++ + '. ' : '- ';
-        const text = blocksOf(item).join('\n');
-        if (text) lines.push(mark + text.replace(/\n/g, '\n' + ' '.repeat(mark.length)));
+    // Whether an element that is no item holds items of the list it is in, not
+    // only of one inside it. Each element is looked through once in a read.
+    const holding = new Map();
+    const shownIn = (el) => el.localName === 'slot'
+      ? el.assignedNodes({ flatten: true }) : (shadowOf(el) || el).childNodes;
+    const holdsItems = (el) => {
+      if (!holding.has(el)) {
+        holding.set(el, [...shownIn(el)].some((node) => node.nodeType === Node.ELEMENT_NODE &&
+          !NOT_CONTENT.has(node.localName) && drawn(node) &&
+          (node.localName === 'li' || (!/^(ul|ol)$/.test(node.localName) && holdsItems(node)))));
       }
+      return holding.get(el);
+    };
+
+    // Its items, also those inside a wrapper or a slot, and whatever else it
+    // shows between them: pages often put the list below an item beside it.
+    const list = (el) => {
+      const lines = [], between = writer();
+      let number = el.localName === 'ol' ? el.start : 0;
+      let indent = '';
+      const add = (mark, text) => lines.push(mark + text.replace(/\n/g, '\n' + ' '.repeat(mark.length)));
+      const flush = () => {
+        between.end();
+        for (const block of between.blocks.splice(0)) add(indent, block);
+      };
+      const gather = (nodes) => {
+        for (const node of nodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            if (!drawn(node)) continue;
+            if (node.localName === 'li') {
+              flush();
+              const mark = plain ? '' : el.localName === 'ol' ? number++ + '. ' : '- ';
+              const text = blocksOf(node).join('\n');
+              if (text) add(mark, text);
+              indent = ' '.repeat(mark.length);
+              continue;
+            }
+            if (node.localName === 'slot' || (!/^(ul|ol)$/.test(node.localName) && holdsItems(node))) {
+              gather(shownIn(node));
+              continue;
+            }
+          }
+          walk(node, between);
+        }
+      };
+      gather((shadowOf(el) || el).childNodes);
+      flush();
       return lines.join('\n');
     };
 
@@ -890,18 +934,27 @@ def _action[**P, T](
     @functools.wraps(method)
     async def acting(self: Page, *args: P.args, **kwargs: P.kwargs) -> T:
         # The decorator is Page's own, only defined outside the class to wrap its methods.
+        # Before the turn, which goes by how many windows belong together.
+        await self.take_up_late_tabs()
         async with self._turn():  # pyright: ignore[reportPrivateUsage]
-            await self._note_tabs()  # pyright: ignore[reportPrivateUsage]
             # A file chooser from before, such as one a person answered, is not this action's.
             self._chooser = None  # pyright: ignore[reportPrivateUsage]
             self._sending = False  # pyright: ignore[reportPrivateUsage]
+            async with self._late:  # pyright: ignore[reportPrivateUsage]
+                # Not while another call is dealing with a late window.
+                self._acting = True  # pyright: ignore[reportPrivateUsage]
             try:
+                await self._note_tabs()  # pyright: ignore[reportPrivateUsage]
+                self._begun = self._departures  # pyright: ignore[reportPrivateUsage]
+                self._begun_in = self._shown  # pyright: ignore[reportPrivateUsage]
                 return await method(self, *args, **kwargs)
             except TargetClosed as error:
                 sending = self._sending  # pyright: ignore[reportPrivateUsage]
                 if sending and await self._closed_itself():  # pyright: ignore[reportPrivateUsage]
                     raise ClosedByPage(str(error)) from error
                 raise
+            finally:
+                self._acting = False  # pyright: ignore[reportPrivateUsage]
 
     return acting
 
@@ -995,7 +1048,8 @@ class Page:
         self._worlds: dict[tuple[str, str], int] = {}
         # The closed shadow trees each of those worlds was handed, by Chrome's
         # number for the tree, and when its document was last searched for them.
-        self._closed: dict[int, tuple[set[int], float]] = {}
+        # By session too: each process numbers its worlds and trees from one.
+        self._closed: dict[tuple[str, int], tuple[set[int], float]] = {}
         # The sessions of the frames that live in a process of their own, by
         # frame, and how to stop listening to each.
         self._frame_sessions: dict[str, Session] = {}
@@ -1010,13 +1064,22 @@ class Page:
         self._within_document = False
         self._requested = False
         self._loading = False
+        # Counts what sets the main frame off to load a document, and the documents
+        # it shows, but no change of address within one; and what that stood at
+        # when the running action began.
+        self._departures = 0
+        self._begun = 0
+        # The loader of the document the main frame shows, and of the one it
+        # showed when the running action began.
+        self._shown = ""
+        self._begun_in = ""
         # The loader of a navigation that has started but not yet shown its document.
         self._upcoming: str | None = None
         self._dialogs: list[dict[str, str]] = []
         # Both off while a person has the page: they answer its dialogs
         # themselves, and a tab they open, such as a sign-in window, stays.
         self.accept_dialogs = True
-        self.close_new_tabs = True
+        self._close_new_tabs = True
         # Takes up a tab this page opened, by its target id, and returns the name
         # it goes by from now on; None when there is no room for it. A new tab is
         # taken up rather than closed because a sign-in window hands its result
@@ -1035,6 +1098,16 @@ class Page:
         self._new_tabs: list[dict[str, Any]] = []
         # Whether the running action has begun to send its input.
         self._sending = False
+        # Whether an action is running, and until when after its input a window
+        # that opens is still its doing.
+        self._acting = False
+        self._late_until = 0.0
+        # Whether a window has opened since then that is somebody else's doing,
+        # and when the last one opened.
+        self._others_opened = False
+        self._opened_at = 0.0
+        # Held while the windows that opened after an action are dealt with.
+        self._late = asyncio.Lock()
         self._handlers: dict[str, Callable[[dict[str, Any]], None]] = {
             "Page.javascriptDialogOpening": self._on_dialog,
             "Page.frameNavigated": self._on_navigated,
@@ -1064,6 +1137,20 @@ class Page:
             stop()
         self._frame_listeners.clear()
         self._frame_sessions.clear()
+
+    @property
+    def close_new_tabs(self) -> bool:
+        """Whether the tabs the page opens are dealt with here (see the class)."""
+        return self._close_new_tabs
+
+    @close_new_tabs.setter
+    def close_new_tabs(self, on: bool) -> None:
+        self._close_new_tabs = on
+        if not on:
+            # Whoever has the page now opens the next window, also one that
+            # comes only after they gave the page back.
+            self._late_until = 0.0
+            self._opened.clear()
 
     @_action
     async def goto(
@@ -1240,6 +1327,7 @@ class Page:
         before = self._commits
         await self._human.click(aim.point)
         place = await self._enter(selector)
+        shown = self._shown
         try:
             await self._require_focus(selector, place, caret_to_end=not clear)
         except PageError as error:
@@ -1249,6 +1337,7 @@ class Page:
                     watch, f"The click on {_quote(selector)}", aim=aim
                 )
             raise
+        typed_into = self._mark(place.doc)
         if clear:
             await self._human.press("ControlOrMeta+A")
             await self._human.press("Backspace")
@@ -1260,12 +1349,32 @@ class Page:
             keys=(place.doc, ""),
         )
         result: dict[str, Any] = {"selector": selector}
-        focus = await self._call("focus", place.selector, False, doc=place.doc)
-        if echo and focus and focus.get("value") is not None:
-            result["value"] = focus["value"][:_VALUE_ECHO_LIMIT]
+        if echo and (value := await self._value_now(place)) is not None:
+            result["value"] = value[:_VALUE_ECHO_LIMIT]
         if submit:
-            await self._human.press("Enter")
+            # The main frame's document last, with nothing waited for before the key.
+            if (
+                typed_into is None
+                or await self._input_count(typed_into) is None
+                or self._shown != shown
+            ):
+                # A form can send itself with its last character: Enter would
+                # go to whatever came after it.
+                result["message"] = _MOVED_ON_NOTE
+            else:
+                await self._human.press("Enter")
         return await self._after_input(result, before)
+
+    async def _value_now(self, place: _Place) -> str | None:
+        """What the field typed into holds; None where it does not say.
+
+        The text is in by now, so a frame that went with it is no failure.
+        """
+        try:
+            focus = await self._call("focus", place.selector, False, doc=place.doc)
+        except (PageError, TimeoutError):
+            return None
+        return focus.get("value") if focus else None
 
     async def site(self, selector: str) -> str:
         """The host name of the document an element is in: the page's, or that of its frame."""
@@ -1511,6 +1620,7 @@ class Page:
             # What was typed into this select a moment ago would count as the start of this.
             await asyncio.sleep(state["rest"] / 1000)
             for key, leads_to in state["keys"]:
+                self._sending = True
                 await self._human.type(key)
                 state = await self._call(
                     "typeAhead", place.selector, index, True, doc=place.doc
@@ -1615,6 +1725,7 @@ class Page:
 
     async def held(self, selector: str) -> str:
         """What an element holds, uncut: the value of a field, else the text it shows."""
+        await self.take_up_late_tabs()
         place = await self._enter(selector)
         await self._open_closed(place.doc)
         found = await self._call("held", place.selector, doc=place.doc)
@@ -1631,6 +1742,7 @@ class Page:
                     f'The field {_quote(name)} must be "text", "html", "@attribute", or '
                     '{"selector": sub_selector, "get": one of those}.',
                 )
+        await self.take_up_late_tabs()
         place = await self._enter(selector)
         found = await self._call(
             "extract", place.selector, fields, limit, doc=place.doc
@@ -1654,6 +1766,7 @@ class Page:
         Chrome changes the size of the view, and the page hears a `resize`
         that no person caused (`captureBeyondViewport`, Chrome 156).
         """
+        await self.take_up_late_tabs()
         async with self._turn():
             await self._ready()
             params: dict[str, Any] = {"format": "png"}
@@ -1850,6 +1963,10 @@ class Page:
         self._worlds.clear()
         self._closed.clear()
         self._commits += 1
+        self._departures += 1
+        self._shown = frame["loaderId"]
+        # The input went to the document before this one, which opens no more windows.
+        self._late_until = 0.0
         self._within_document = False
         self._upcoming = None
         self._note_document(frame["loaderId"])
@@ -1874,6 +1991,7 @@ class Page:
             and params.get("disposition") == "currentTab"
         ):
             self._requested = True
+            self._departures += 1
 
     def _on_request_cleared(self, params: dict[str, Any]) -> None:
         if params.get("frameId") == self._main_frame:
@@ -1885,12 +2003,14 @@ class Page:
         if params.get("navigationType") == "sameDocument" or "loaderId" not in params:
             return
         self._upcoming = params["loaderId"]
+        self._departures += 1
         self._note_document(params["loaderId"])
 
     def _on_started_loading(self, params: dict[str, Any]) -> None:
         if params.get("frameId") == self._main_frame:
             self._loading = True
             self._requested = False
+            self._departures += 1
 
     def _on_stopped_loading(self, params: dict[str, Any]) -> None:
         if params.get("frameId") != self._main_frame:
@@ -1902,7 +2022,11 @@ class Page:
         self._upcoming = None
 
     def _on_window_open(self, params: dict[str, Any]) -> None:
-        self._opened.append(params.get("url", ""))
+        self._opened_at = time.monotonic()
+        if self.close_new_tabs and (self._acting or self._opened_at < self._late_until):
+            self._opened.append(params.get("url", ""))
+        else:
+            self._others_opened = True
         if self.close_new_tabs and self.adopt is not None and self._emulating_focus:
             # The window this opens will be driven too, and takes the focus from
             # this page as from a person's: the page is told the truth from now
@@ -2018,13 +2142,35 @@ class Page:
         if self._requested:
             await self._until(lambda: not self._requested, _REQUEST_SECONDS)
             self._requested = False
-        if self._loading:
+        # A document that was there before the action and still loads, as one with
+        # a picture that never comes, is no reason to wait.
+        if self._loading and (self._departures != self._begun or self._upcoming):
             await self._until(lambda: not self._loading, _NAVIGATION_SECONDS)
 
     async def _note_tabs(self) -> None:
-        self._opened.clear()
-        self._new_tabs.clear()
-        self._tabs_before = frozenset(tab["targetId"] for tab in await self._tabs())
+        tabs = frozenset(tab["targetId"] for tab in await self._tabs())
+        if self._others_opened or not self._opened:
+            self._opened.clear()
+            self._others_opened = False
+            self._tabs_before = tabs
+        # Otherwise one more has opened since the late ones were dealt with: it
+        # is new, and stays so until the end of this action.
+
+    async def take_up_late_tabs(self, *, leave: bool = False) -> None:
+        """Deal with the tabs the last action opened only once it was over.
+
+        A page often opens a window a moment after the click, when its server
+        has answered. Where somebody else, such as a person who had the page,
+        opened one as well since, nothing says whose is whose: all are left alone.
+        `take_new_tabs` tells what became of them. With `leave`, those that
+        cannot be adopted are left open, for a person who is to have the page.
+        """
+        async with self._late:
+            if self._acting:
+                return  # What opens now is that action's to deal with.
+            if self._session.closed:
+                self._opened.clear()
+            await self._take_up_new_tabs(leave=leave)
 
     async def _tabs(self) -> list[dict[str, Any]]:
         """The tabs that were opened from this page and are still there."""
@@ -2038,54 +2184,70 @@ class Page:
             and target.get("openerId") == self._session.target_id
         ]
 
-    async def _take_up_new_tabs(self) -> None:
+    async def _take_up_new_tabs(self, *, leave: bool = False) -> None:
         """Deal with the tabs the running action opened, and note each for its result.
 
         A tab is told apart from others by the page it was opened from, so the
         tabs another page opens at the same time are never taken for this one's.
         """
-        opened, self._opened = self._opened, []
+        opened = tuple(self._opened)
         if not opened or not self.close_new_tabs:
+            self._opened.clear()
             return
         # Until its first page arrives a window shows no address, and one opened
         # to a link to another program never gets one (Chrome 158).
         only_links = all(_leaves_the_browser(url) for url in opened)
-        closing: list[str] = []
+        closing: dict[str, dict[str, Any]] = {}
+        # Each is dealt with once it is adopted or closed. Whatever is left when
+        # this is cut short, as by a call that is cancelled, waits for the next action.
         for tab in await self._appeared(len(opened)):
             url: str = tab.get("url", "")
             address = url or (opened[0] if len(opened) == 1 else "")
-            if _leaves_the_browser(url) if url else only_links:
-                closing.append(tab["targetId"])
-                self._new_tabs.append(_closed(address, _APP_LINK_NOTE))
+            if not leave and (_leaves_the_browser(url) if url else only_links):
+                closing[tab["targetId"]] = _closed(address, _APP_LINK_NOTE)
                 continue
             try:
                 name = await self.adopt(tab["targetId"]) if self.adopt is not None else None
             except ConnectionClosed:
                 raise
             except CDPError:
-                continue  # It closed again before it could be taken up.
+                # It closed again before it could be taken up.
+                self._tabs_before |= {tab["targetId"]}
+                continue
             except TimeoutError:
-                closing.append(tab["targetId"])
-                self._new_tabs.append(_closed(address, _STUCK_NOTE))
+                if leave:
+                    self._tabs_before |= {tab["targetId"]}
+                    continue
+                closing[tab["targetId"]] = _closed(address, _STUCK_NOTE)
                 continue
             if name is not None:
+                self._tabs_before |= {tab["targetId"]}
                 note = _NEW_TAB_NOTE.format(tab=name)
                 self._new_tabs.append({"tab": name, "url": address, "message": note})
                 continue
-            closing.append(tab["targetId"])
+            if leave:
+                self._tabs_before |= {tab["targetId"]}
+                continue
             note = _NO_ROOM_NOTE if self.adopt is not None else _CLOSED_TAB_NOTE
-            self._new_tabs.append(_closed(address, note))
-        await self._close_targets(closing)
+            closing[tab["targetId"]] = _closed(address, note)
+        await self._close_targets(list(closing))
+        self._new_tabs += closing.values()
+        self._tabs_before |= set(closing)
+        # Others may have opened meanwhile.
+        del self._opened[: len(opened)]
 
     async def _appeared(self, count: int) -> list[dict[str, Any]]:
         """The tabs opened since the action began, once there are `count` or a moment has passed.
 
         A tab shows up a moment after the page asks for it. Fewer may come: a
-        page can open an address in a window it opened before.
+        page can open an address in a window it opened before. None, where one
+        of them may be somebody else's.
         """
-        deadline = time.monotonic() + _NEW_TAB_SECONDS
+        deadline = self._opened_at + _NEW_TAB_SECONDS
         while True:
             tabs = await self._tabs()
+            if self._others_opened:
+                return []
             new = [tab for tab in tabs if tab["targetId"] not in self._tabs_before]
             if len(new) >= count or time.monotonic() > deadline:
                 return new
@@ -2124,6 +2286,8 @@ class Page:
             pass
 
     async def _after_input(self, result: dict[str, Any], before: int) -> dict[str, Any]:
+        if self._sending and self._shown == self._begun_in:
+            self._late_until = time.monotonic() + _LATE_TAB_SECONDS
         await self._settle()
         if self._commits != before:
             result |= await self.location()
@@ -2164,7 +2328,8 @@ class Page:
         at = doc or self._main()
         try:
             world = await self._context(at)
-            known, searched = self._closed.get(world, (set[int](), 0.0))
+            searched_in = (at.session.session_id, world)
+            known, searched = self._closed.get(searched_in, (set[int](), 0.0))
             if waiting and time.monotonic() - searched < _CLOSED_SEARCH_SECONDS:
                 return False
             reply = await at.session.send(
@@ -2181,7 +2346,7 @@ class Page:
                 "DOM.describeNode",
                 {"objectId": reply["result"]["objectId"], "depth": -1, "pierce": True},
             )
-            self._closed[world] = (known, time.monotonic())
+            self._closed[searched_in] = (known, time.monotonic())
             fresh = [root for root in _closed_roots(tree["node"]) if root not in known]
             fresh = fresh[: _CLOSED_ROOTS - len(known)]
             if not fresh:
@@ -2765,21 +2930,26 @@ class Page:
             point = [aim.point.x - left, aim.point.y - top]
         marks: list[_Mark] = []
         for index, doc in enumerate(docs):
-            at = doc or self._main()
             try:
                 found = await self._call("inputs", point, doc=doc)
             except PageError:
                 continue
-            world = self._worlds.get((at.session.session_id, at.frame))
-            if not _is_object(found) or world is None:
+            mark = self._mark(doc, found["count"]) if _is_object(found) else None
+            if mark is None:
                 continue
             if index == len(docs) - 1 and _elsewhere(found["receiver"], key):
                 marks = []
                 break
-            marks.append(_Mark(at, world, found["count"]))
+            marks.append(mark)
         # Every action that sends input looks here right before it does, `press` as it does.
         self._sending = True
         return _Watch(marks, self._commits)
+
+    def _mark(self, doc: _Doc | None, count: int = 0) -> _Mark | None:
+        """A document as it is now, to tell later whether it is still there."""
+        at = doc or self._main()
+        world = self._worlds.get((at.session.session_id, at.frame))
+        return _Mark(at, world, count) if world is not None else None
 
     async def _require_received(
         self,

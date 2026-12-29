@@ -104,7 +104,8 @@ _SNAPSHOT_JS = r"""
     if (type) item.type = type;
     if (role) item.role = role;
     if (label) item.label = label;
-    if ('value' in el && type !== 'password' && el.localName !== 'button') {
+    // The property, not the attribute: a page may write it as "Password".
+    if ('value' in el && el.type !== 'password' && el.localName !== 'button') {
       const value = clip(el.value, 80);
       if (value) item.value = value;
     }

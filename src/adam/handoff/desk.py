@@ -410,6 +410,7 @@ class Desk:
             live=entry.takeover is not None,
             expires_in=handoff.expires_at - self._clock(),
             upload_limit=UPLOAD_LIMIT_BYTES,
+            upload_files=UPLOAD_LIMIT_FILES,
             note_limit=NOTE_LIMIT_CHARS,
             nonce=nonce,
             watched=self.watching is not None,
@@ -446,6 +447,15 @@ class Desk:
         takeover = entry.takeover
         if takeover is None or not takeover.wants_file:
             return _problem(409, "The page is not asking for a file.")
+        choice = request.query_params.get("choice", "")
+        if "first" in request.query_params:
+            # Chosen again after a failure, or instead: what came before is not wanted twice.
+            try:
+                entry.uploads.drop(takeover.begin_files(choice))
+            except CDPError:
+                pass  # Refused below: made for a file field the page no longer asks for.
+        if not takeover.expects(choice):
+            return _problem(409, "The page is asking for another file now. Choose again.")
         if takeover.files_waiting >= UPLOAD_LIMIT_FILES:
             return _problem(413, f"At most {UPLOAD_LIMIT_FILES} files can be sent at once.")
         declared = request.headers.get("content-length", "")
@@ -460,7 +470,9 @@ class Desk:
         except ClientDisconnect:
             return _problem(400, "The upload was interrupted.")
         try:
-            attached = await takeover.add_file(path, more="more" in request.query_params)
+            attached = await takeover.add_file(
+                path, choice=choice, more="more" in request.query_params
+            )
         except (CDPError, TimeoutError) as error:
             _log.info("Handoff %s: a file was not attached: %s", short(entry.handoff.id), error)
             return _problem(409, "The page did not take the file. Try choosing it again.")

@@ -32,12 +32,13 @@ from fixture_site import FixtureSite
 from mcp import Client
 from test_chrome_page import CHROME, PNG_SIGNATURE, browsers_on, click_as_a_person, data_page
 
-from adam.agent_tools import AgentTools
+from adam.agent_tools import AgentTools, ToolResult
 from adam.chrome.cdp import Connection
 from adam.chrome.steps import STEPS_SCHEMA
 from adam.config import load_config
 from adam.daemon import (
     _serve,
+    _to_mcp,
     addressed_to,
     build_desk_app,
     build_servers,
@@ -123,6 +124,16 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+class AnswerTest(unittest.TestCase):
+    def test_an_answer_is_written_as_it_reads(self) -> None:
+        data = {"\u540d\u524d": "\u65e5\u672c\u8a9e \U0001f642", "path": "a\\u00e9", "cut": "half \ud83d"}
+        [content] = _to_mcp(ToolResult(data)).content
+        assert isinstance(content, mcp_types.TextContent)
+        self.assertIn('"\u540d\u524d": "\u65e5\u672c\u8a9e \U0001f642"', content.text)
+        content.text.encode()
+        self.assertEqual(json.loads(content.text), {**data, "cut": "half \ufffd"})
 
 
 @tests_on_class_loop
@@ -474,7 +485,7 @@ class DaemonTest(unittest.TestCase):
         )
         self.aged("signin-popup", 10)
         listed = (await self.tabs())["default"]["signin-popup"]
-        self.assertEqual((listed["person_has_it"], listed["idle_minutes"]), (False, 0))
+        self.assertEqual((listed["person_has_it"], listed["idle_minutes"]), (True, 0))
         # It was in use until the person finished, and counts from then on.
         await self.finish(self.handoff_id(), "done", "Logged in.")
         self.assertEqual((await self.tabs())["default"]["signin-popup"]["idle_minutes"], 0)
@@ -1386,7 +1397,12 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(asked["status"], "waiting")
         refused = await self.run_steps({"do": "read"}, tab=tab)
         self.assertEqual(refused["error"]["code"], "HUMAN_IN_CONTROL")
-        self.assertTrue((await self.run_steps({"do": "click", "selector": "#change"}))["completed"])
+        # A click in the page that opened it would take the focus from the person.
+        refused = await self.run_steps({"do": "click", "selector": "#change"})
+        self.assertEqual(refused["error"]["code"], "HUMAN_IN_CONTROL")
+        self.assertIn('the tab "main-popup"', refused["error"]["message"])
+        self.assertTrue((await self.run_steps({"do": "read"}, tab="unrelated"))["completed"])
+        await self.call("browser_close", {"tab": "unrelated"})
         await self.finish(self.handoff_id(), "done", "")
         done, _ = await self.call("human_wait", {"id": asked["id"]})
         self.assertEqual((done["status"], done["tab"], done["url"]), ("done", tab, article))
@@ -1407,6 +1423,155 @@ class DaemonTest(unittest.TestCase):
         self.assertIn('Carry on in "main"', ended["message"])
         refused = await self.run_steps({"do": "read"}, tab=tab)
         self.assertEqual(refused["error"]["code"], "TAB_CLOSED")
+
+    async def test_a_person_who_has_a_page_has_the_windows_it_opened_too(self) -> None:
+        self.close_afterwards("family", "family-popup")
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="family",
+        )
+        tabs = self.tools.browser.tabs
+        both = [tabs["family"], tabs["family-popup"]]
+
+        def whose() -> list[tuple[bool, bool]]:
+            return [(page.accept_dialogs, page.close_new_tabs) for page in both]
+
+        asking = {"kind": "authenticate", "instructions": "Sign in."}
+        with mock.patch.object(Takeover, "start", side_effect=TimeoutError("no answer")):
+            failed, _ = await self.call("human_request", {**asking, "tab": "family"})
+        self.assertEqual(failed["error"]["code"], "HANDOFF_FAILED")
+        self.assertEqual(whose(), [(True, True)] * 2)
+
+        asked, _ = await self.call("human_request", {**asking, "tab": "family"})
+        self.assertEqual(whose(), [(False, False)] * 2)
+        for name, arguments in (
+            ("browser_run", {"steps": [{"do": "read"}]}),
+            ("browser_close", {}),
+            ("human_request", asking),
+        ):
+            with self.subTest(tool=name):
+                refused, _ = await self.call(name, {**arguments, "tab": "family-popup"})
+                self.assertEqual(refused["error"]["code"], "HUMAN_IN_CONTROL")
+                self.assertIn(asked["id"], refused["error"]["message"])
+        # Done while nobody waits: the next call in either takes both back.
+        await self.finish(self.handoff_id(), "done", "")
+        read = await self.run_steps({"do": "read"}, tab="family-popup")
+        self.assertTrue(read["completed"], read)
+        self.assertEqual(whose(), [(True, True)] * 2)
+
+    async def test_a_window_is_given_back_though_the_page_that_opened_it_has_closed(self) -> None:
+        self.close_afterwards("gone", "gone-popup")
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="gone",
+        )
+        tabs = self.tools.browser.tabs
+        opener, popup = tabs["gone"].session, tabs["gone-popup"]
+        await self.call(
+            "human_request", {"kind": "authenticate", "instructions": "Sign in.", "tab": "gone"}
+        )
+        self.assertIs(popup.accept_dialogs, False)
+        await opener.connection.send("Target.closeTarget", {"targetId": opener.target_id})
+        async with asyncio.timeout(10):
+            while self.tools._person_has(("default", "gone-popup")):  # pyright: ignore[reportPrivateUsage]
+                await asyncio.sleep(0.02)
+        # Nobody waits for the request, and the window is all that is left.
+        read = await self.run_steps({"do": "read"}, tab="gone-popup")
+        self.assertTrue(read["completed"], read)
+        self.assertEqual((popup.accept_dialogs, popup.close_new_tabs), (True, True))
+
+    async def test_a_window_that_opened_late_is_handed_over_with_its_page(self) -> None:
+        self.close_afterwards("late", "late-popup")
+        address = json.dumps(self.site.page("article.html"))
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {
+                "do": "evaluate",
+                "expression": "document.getElementById('change').addEventListener('click', () =>"
+                f" setTimeout(() => window.open({address}), 300))",
+            },
+            {"do": "click", "selector": "#change"},
+            tab="late",
+        )
+        page = self.tools.browser.tabs["late"]
+        async with asyncio.timeout(5):
+            while not await page._tabs():  # pyright: ignore[reportPrivateUsage]
+                await asyncio.sleep(0.02)
+        start, tried = Takeover.start, list[Any]()
+
+        async def and_somebody_looks(takeover: Takeover, *arguments: Any, **options: Any) -> Any:
+            # It is listed by now, and a call to it waits until the person has it.
+            listed = (await self.tabs())["default"]
+            self.assertIn("late-popup", listed)
+            tried.append(asyncio.ensure_future(self.run_steps({"do": "read"}, tab="late-popup")))
+            await asyncio.sleep(0.5)
+            self.assertFalse(tried[0].done())
+            return await start(takeover, *arguments, **options)
+
+        with mock.patch.object(Takeover, "start", and_somebody_looks):
+            asked, _ = await self.call(
+                "human_request", {"kind": "authenticate", "instructions": "Sign in.", "tab": "late"}
+            )
+        self.assertEqual(asked["new_tab"]["tab"], "late-popup")
+        self.assertEqual((await tried[0])["error"]["code"], "HUMAN_IN_CONTROL")
+        self.assertIs(self.tools.browser.tabs["late-popup"].accept_dialogs, False)
+        await self.finish(self.handoff_id(), "done", "")
+
+    async def test_a_late_window_without_room_is_left_to_the_person(self) -> None:
+        self.close_afterwards("late")
+        await self.run_steps({"do": "goto", "url": self.site.page("index.html")}, tab="late")
+        page = self.tools.browser.tabs["late"]
+        address = json.dumps(self.site.page("article.html"))
+        await self.run_steps(
+            {
+                "do": "evaluate",
+                "expression": "document.getElementById('change').addEventListener('click', () =>"
+                f" setTimeout(() => window.open({address}), 300))",
+            },
+            {"do": "click", "selector": "#change"},
+            tab="late",
+        )
+        async with asyncio.timeout(5):
+            while not (opened := await page._tabs()):  # pyright: ignore[reportPrivateUsage]
+                await asyncio.sleep(0.02)
+        with mock.patch.object(page, "adopt", mock.AsyncMock(return_value=None)):
+            await self.call(
+                "human_request", {"kind": "authenticate", "instructions": "Sign in.", "tab": "late"}
+            )
+        left = await page._tabs()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([tab["targetId"] for tab in left], [opened[0]["targetId"]])
+        await self.finish(self.handoff_id(), "done", "")
+        await page.session.connection.send("Target.closeTarget", {"targetId": opened[0]["targetId"]})
+
+    async def test_a_request_waits_for_a_run_in_a_window_of_the_page(self) -> None:
+        self.close_afterwards("busy", "busy-popup")
+        await self.run_steps(
+            {"do": "goto", "url": self.site.page("index.html")},
+            {"do": "click", "selector": "#link-new-tab"},
+            tab="busy",
+        )
+        running = asyncio.ensure_future(
+            self.run_steps(
+                # Between two steps the page is free, but the run is not over.
+                {"do": "wait", "ms": 200},
+                {"do": "wait", "ms": 200},
+                {"do": "wait", "ms": 200},
+                {"do": "evaluate", "expression": "Date.now()"},
+                tab="busy-popup",
+            )
+        )
+        state = self.tools._state(("default", "busy-popup"))  # pyright: ignore[reportPrivateUsage]
+        while not state.lock.locked():
+            await asyncio.sleep(0.01)
+        await self.call(
+            "human_request", {"kind": "authenticate", "instructions": "Sign in.", "tab": "busy"}
+        )
+        run = await running
+        self.assertTrue(run["completed"], run)
+        self.assertGreaterEqual(self.notified[-1] * 1000, run["steps"][3]["value"])
+        await self.finish(self.handoff_id(), "done", "")
 
     async def test_a_dialog_waits_for_the_person_while_they_have_the_page(self) -> None:
         await self.run_steps({"do": "goto", "url": self.site.page("dialogs.html")})

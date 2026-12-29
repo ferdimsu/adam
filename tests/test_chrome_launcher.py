@@ -450,6 +450,31 @@ class StoppingTests(ChromeCase):
         await chrome.close()
         self.assertFalse(chrome.running)
 
+    async def test_whoever_is_cancelled_while_closing_still_leaves_no_process(self) -> None:
+        chrome = await self.launch()
+        await self.info(chrome)
+        asked, send = asyncio.Event(), chrome.connection.send
+
+        async def slow(method: str, *args: Any, **options: Any) -> dict[str, Any]:
+            if method == "Browser.close":
+                asked.set()
+                await asyncio.sleep(0.2)
+            return await send(method, *args, **options)
+
+        with mock.patch.object(chrome.connection, "send", slow):
+            closing = asyncio.ensure_future(chrome.close())
+            waiting = asyncio.ensure_future(chrome.close())
+            await asked.wait()
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+        # By the time the cancelled caller is let go, the profile is free again.
+        self.assertEqual(self.processes(), [])
+        self.assertEqual(self.exit_type(), "Normal")
+        await waiting
+        self.assertTrue(chrome.connection.closed)
+        await self.launch()
+
     async def test_a_browser_that_died_is_noticed_and_its_profile_starts_again(self) -> None:
         chrome = await self.launch()
         page = await chrome.page()

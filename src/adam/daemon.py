@@ -108,8 +108,9 @@ identity check, a purchase approval, a decision only your operator can make),
 call human_request. First bring the page to the exact step you cannot do, then
 write instructions the person can follow without guessing. If it returns
 "waiting", call human_wait with its id until the request ends. The person
-gets one tab, the one you name. While they have it, browser tools on that tab
-fail with HUMAN_IN_CONTROL: wait for them, or work in another tab meanwhile.
+gets one tab, the one you name. While they have it, browser tools on that tab,
+and on windows it opened or was opened from, fail with HUMAN_IN_CONTROL: wait
+for them, or work in another tab meanwhile.
 Afterwards take a snapshot, since the person may have changed the page.
 """
 
@@ -391,8 +392,14 @@ async def tell_operator(handoff: Handoff, link: str) -> None:
     )
 
 
+def _whole(text: str) -> str:
+    """The text with every half of a character pair, which cannot be sent, replaced."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def _to_mcp(result: ToolResult) -> types.CallToolResult:
-    text = result.text or json.dumps(result.data)
+    # Without escapes, which make text in most languages several times longer.
+    text = _whole(result.text or json.dumps(result.data, ensure_ascii=False))
     content: list[Any] = [types.TextContent(type="text", text=text)]
     content += [
         types.ImageContent(

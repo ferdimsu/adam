@@ -23,6 +23,7 @@ import functools
 import json
 import logging
 import random
+import secrets
 import sys
 import weakref
 from collections import deque
@@ -228,6 +229,10 @@ class Shown(Protocol):
     async def hide(self, sink: Sink | None = None) -> None: ...
 
 
+# Another chooser has opened since, the person has chosen again, or left it.
+_NOT_ASKED = "The page is not asking for this file any more."
+
+
 @dataclass(frozen=True)
 class _Chooser:
     backend_node_id: int
@@ -235,6 +240,8 @@ class _Chooser:
     multiple: bool
     # Where the file field lives: the tab's session, or that of a frame of another site.
     session: Session
+    # Told to the person's page, whose files name the chooser they were picked for.
+    id: str
 
 
 # A frame of another site runs in a process of its own, which Chrome shows as a
@@ -392,7 +399,10 @@ class Takeover:
         self._unsubscribe = self.session.connection.subscribe(self._on_browser_event)
         self._watch_for_detach()
         await self._first.start()
-        await self._discover()
+        if await self._discover():
+            # A window that was open already can be behind the page it came
+            # from, or before it where the window could not be followed.
+            await self._tabs[-1].bring_to_front()
 
     async def stop(self) -> None:
         """Give the page back: nothing of the handoff stays switched on in it or in its tabs.
@@ -445,14 +455,28 @@ class Takeover:
         """Carry out one message from the person's browser; raises `BadInput` if it is malformed."""
         await self._tabs[-1].input(message)
 
-    async def add_file(self, path: Path, *, more: bool) -> Attached | None:
-        """Take one received file for the waiting file chooser.
+    def begin_files(self, choice: str) -> list[Path]:
+        """Expect the files of a choice the person made.
+
+        `choice` names it: the id of the chooser it was made for, a dot, and
+        anything that tells it from the person's other choices there. Raises
+        CDPError unless that chooser still waits. Returns the files of a choice
+        before it that were not all received, which nobody needs any more.
+        """
+        return self._tabs[-1].begin_files(choice)
+
+    def expects(self, choice: str) -> bool:
+        """Whether further files of this choice are still wanted."""
+        return self._tabs[-1].expects(choice)
+
+    async def add_file(self, path: Path, *, choice: str, more: bool) -> Attached | None:
+        """Take one received file for the file chooser that `choice` was begun for.
 
         With `more`, further files of the same choice follow. With the last
         one the chooser gets them all, as if the person had picked them in the
         browser itself. Returns what the page was given, or None: not yet.
         """
-        return await self._tabs[-1].add_file(path, more=more)
+        return await self._tabs[-1].add_file(path, choice=choice, more=more)
 
     def tab_notice(self, tab: _Tab, message: dict[str, Any]) -> None:
         """Pass on what a tab has to say, if it is the one the person sees."""
@@ -496,8 +520,11 @@ class Takeover:
             except (CDPError, TimeoutError) as error:
                 _log.info("A tab could not be shown: %s", error)
 
-    async def _discover(self) -> None:
-        """Have the browser announce new tabs, and take up those the page has open already."""
+    async def _discover(self) -> bool:
+        """Have the browser announce new tabs, and take up those the page has open already.
+
+        Whether there were any, followed or not.
+        """
         connection = self.session.connection
         self._discovering = True
         _DISCOVERING[connection] = _DISCOVERING.get(connection, 0) + 1
@@ -513,8 +540,10 @@ class Takeover:
         # Whoever opens the link first is put straight into the tab that is in
         # front. The browser also announces every open tab by itself when asked
         # to discover them, and a tab taken up from that announcement counts too.
+        found_any = len(self._following) > 1
         while adopting := tuple(self._adopting):
             await asyncio.gather(*adopting, return_exceptions=True)
+        return found_any
 
     async def _stop_discovering(self) -> None:
         if not self._discovering:
@@ -661,7 +690,9 @@ class _Tab:
         self._shown = False
         # The browser being made to open a list or to choose from it.
         self._choosing: asyncio.Task[None] | None = None
+        # The files received of the choice under way, and the name of that choice.
         self._files: list[Path] = []
+        self._choice: str | None = None
         # The frames of other sites in this tab, by session, and how to stop listening to each.
         self._frames: dict[str, tuple[Session, Callable[[], None]]] = {}
 
@@ -686,6 +717,12 @@ class _Tab:
         await self.session.send(
             "Target.setAutoAttach", _FOLLOW_FRAMES, timeout=_SETUP_TIMEOUT_SECONDS
         )
+
+    async def bring_to_front(self) -> None:
+        try:
+            await self.session.send("Page.bringToFront", timeout=_SETUP_TIMEOUT_SECONDS)
+        except (CDPError, TimeoutError) as error:
+            _log.info("A tab could not be brought to the front: %s", error)
 
     def release(self) -> None:
         """Stop listening to the tab, but for dialogs still to come of what the person did."""
@@ -725,8 +762,8 @@ class _Tab:
             self._unsubscribe = lambda: None
 
     async def _switch_off(self) -> None:
-        self._chooser = self._dialog = None
-        self._files.clear()
+        self._dialog = None
+        self._drop_chooser()
         frames, self._frames = list(self._frames), {}
         if self.closed:
             return
@@ -751,7 +788,7 @@ class _Tab:
         if self._dialog is not None:
             self._notice(self._dialog)
         if self._chooser is not None:
-            self._notice({"t": "file", "multiple": self._chooser.multiple})
+            self._ask_for_file(self._chooser)
         self._location_task = asyncio.get_running_loop().create_task(self._report_location())
         await self.session.send(
             "Page.startScreencast",
@@ -824,15 +861,31 @@ class _Tab:
             case "select_cancel":
                 self._drop_select()
             case "file_cancel":
-                self._chooser = None
-                self._files.clear()
+                self._drop_chooser()
             case other:
                 raise BadInput(f"Unknown message type {other!r}.")
 
-    async def add_file(self, path: Path, *, more: bool) -> Attached | None:
+    def begin_files(self, choice: str) -> list[Path]:
+        if self._chooser is None or choice.partition(".")[0] != self._chooser.id:
+            raise CDPError(_NOT_ASKED)
+        left, self._files = self._files, []
+        self._choice = choice
+        return left
+
+    def expects(self, choice: str) -> bool:
+        return self._chooser is not None and choice == self._choice
+
+    def _ask_for_file(self, chooser: _Chooser) -> None:
+        self._notice({"t": "file", "multiple": chooser.multiple, "id": chooser.id})
+
+    def _drop_chooser(self) -> None:
+        self._chooser = self._choice = None
+        self._files.clear()
+
+    async def add_file(self, path: Path, *, choice: str, more: bool) -> Attached | None:
         chooser = self._chooser
-        if chooser is None:
-            raise CDPError("The page is not asking for a file.")
+        if chooser is None or not self.expects(choice):
+            raise CDPError(_NOT_ASKED)
         if not chooser.multiple:
             self._files.clear()
         self._files.append(path)
@@ -844,6 +897,8 @@ class _Tab:
             self.session.connection, chooser.session.target_id, chooser.frame_id
         )
         try:
+            if self._chooser is not chooser or not self.expects(choice):
+                raise CDPError(_NOT_ASKED)
             await chooser.session.send(
                 "DOM.setFileInputFiles",
                 {"files": [str(file) for file in files], "backendNodeId": chooser.backend_node_id},
@@ -852,8 +907,9 @@ class _Tab:
         except BaseException:
             await document.stop()
             raise
-        self._chooser = None
-        self._notice({"t": "file_done", "count": len(files)})
+        if self._chooser is chooser and self.expects(choice):
+            self._drop_chooser()
+            self._notice({"t": "file_done", "count": len(files)})
         return Attached(files, document)
 
     def _on_event(self, method: str, params: dict[str, Any]) -> None:
@@ -906,10 +962,12 @@ class _Tab:
             # Opened by script without a file input: there is nothing to set files on.
             self._notice({"t": "file_unsupported"})
             return
-        self._files.clear()
+        self._drop_chooser()
         multiple = params.get("mode") == "selectMultiple"
-        self._chooser = _Chooser(node, str(params.get("frameId", "")), multiple, session)
-        self._notice({"t": "file", "multiple": multiple})
+        self._chooser = _Chooser(
+            node, str(params.get("frameId", "")), multiple, session, secrets.token_hex(4)
+        )
+        self._ask_for_file(self._chooser)
 
     def _on_frame_attached(self, params: dict[str, Any]) -> None:
         """Take up a frame of another site, to hear of the file choosers it opens."""
@@ -933,8 +991,7 @@ class _Tab:
         unsubscribe()
         if self._chooser is not None and self._chooser.session is frame:
             # The frame that asked for a file has gone, and its question with it.
-            self._chooser = None
-            self._files.clear()
+            self._drop_chooser()
 
     def _on_frame_event(self, frame: Session, method: str, params: dict[str, Any]) -> None:
         if method == "Page.fileChooserOpened":

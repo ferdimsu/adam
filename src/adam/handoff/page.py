@@ -73,6 +73,7 @@ def handoff_page(
     live: bool,
     expires_in: float,
     upload_limit: int,
+    upload_files: int,
     note_limit: int,
     nonce: str,
     watched: bool = False,
@@ -91,6 +92,7 @@ def handoff_page(
         "LIVE": "1" if live else "0",
         "EXPIRES_IN": str(max(int(expires_in), 0)),
         "UPLOAD_LIMIT": str(upload_limit),
+        "UPLOAD_FILES": str(upload_files),
         "UPLOAD_LIMIT_MB": str(upload_limit // (1024 * 1024)),
         "WATCHED": "1" if watched else "0",
     }

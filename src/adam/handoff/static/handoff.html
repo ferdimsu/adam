@@ -115,7 +115,7 @@ textarea { display: block; min-height: 76px; resize: vertical; }
 }
 </style>
 </head>
-<body data-live="[[LIVE]]" data-note-required="[[NOTE_REQUIRED]]" data-upload-limit="[[UPLOAD_LIMIT]]" data-expires-in="[[EXPIRES_IN]]" data-watched="[[WATCHED]]">
+<body data-live="[[LIVE]]" data-note-required="[[NOTE_REQUIRED]]" data-upload-limit="[[UPLOAD_LIMIT]]" data-upload-files="[[UPLOAD_FILES]]" data-expires-in="[[EXPIRES_IN]]" data-watched="[[WATCHED]]">
 <div class="page">
 <header>
 <h1>Adam: [[HEADING]]</h1>
@@ -227,6 +227,7 @@ type into a field that shows it.</p>
   const LIVE = data.live === '1';
   const NOTE_REQUIRED = data.noteRequired === '1';
   const UPLOAD_LIMIT = Number(data.uploadLimit);
+  const UPLOAD_FILES = Number(data.uploadFiles);
   const BASE = location.pathname.replace(/\/+$/, '');
   const MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
   const TEXT_LIMIT = 20000;
@@ -367,7 +368,7 @@ type into a field that shows it.</p>
       case 'trouble':
         veil('The page cannot be shown right now. Trying again…');
         break;
-      case 'file': showFilePrompt(message.multiple); break;
+      case 'file': showFilePrompt(message); break;
       case 'file_done':
         $('file-prompt').hidden = true;
         notice('File attached. It is deleted from this server once the page has sent it.');
@@ -774,49 +775,69 @@ type into a field that shows it.</p>
     return Math.floor(bytes / (1024 * 1024));
   }
 
-  function showFilePrompt(multiple) {
-    const input = $('file-input');
-    input.value = '';
-    input.multiple = Boolean(multiple);
-    input.disabled = false;
-    $('file-status').textContent = '';
+  // The chooser of the page that the prompt on screen is for.
+  let chooser = '';
+
+  function showFilePrompt(message) {
+    if (message.id !== chooser) {
+      chooser = message.id;
+      // A field of its own for each: the device's file picker can still be open
+      // for the last one, and what is picked there is not for this one.
+      const input = $('file-input').cloneNode(false);
+      input.value = '';
+      input.multiple = Boolean(message.multiple);
+      input.disabled = false;
+      input.addEventListener('change', () => {
+        const files = Array.from(input.files || []);
+        // Emptied, or choosing the same files again after a failure would do nothing.
+        input.value = '';
+        if (files.length && chooser === message.id) sendFiles(files, message.id, input);
+      });
+      $('file-input').replaceWith(input);
+      $('file-status').textContent = '';
+    }
     reveal($('file-prompt'));
   }
 
-  async function sendFiles(files) {
+  async function sendFiles(files, asked, input) {
     const status = $('file-status');
+    if (files.length > UPLOAD_FILES) {
+      status.textContent = 'Choose at most ' + UPLOAD_FILES + ' files.';
+      return;
+    }
     const tooLarge = files.find((file) => file.size > UPLOAD_LIMIT);
     if (tooLarge) {
       status.textContent = '“' + tooLarge.name + '” is larger than ' + megabytes(UPLOAD_LIMIT) + ' MB.';
       return;
     }
-    $('file-input').disabled = true;
+    input.disabled = true;
+    // Names this choice, so that what is left of an earlier one is not added to it.
+    const choice = asked + '.' + Math.random().toString(36).slice(2);
+    // Another prompt may be on screen by the time there is something to say.
+    const say = (text) => { if (chooser === asked) status.textContent = text; };
     try {
       for (let index = 0; index < files.length; index += 1) {
-        status.textContent = 'Sending ' + files[index].name + '…';
-        const more = index < files.length - 1 ? '&more=1' : '';
+        say('Sending ' + files[index].name + '…');
+        const part = '&choice=' + choice + (index === 0 ? '&first=1' : '') +
+          (index < files.length - 1 ? '&more=1' : '');
         const response = await fetch(
-          BASE + '/upload?name=' + encodeURIComponent(files[index].name) + more,
+          BASE + '/upload?name=' + encodeURIComponent(files[index].name) + part,
           { method: 'POST', body: files[index], headers: { 'Content-Type': 'application/octet-stream' } },
         );
         if (!response.ok) {
           const problem = await response.json().catch(() => null);
-          status.textContent = (problem && problem.error) || 'The file could not be sent.';
+          say((problem && problem.error) || 'The file could not be sent.');
           return;
         }
       }
-      status.textContent = 'Sent.';
+      say('Sent.');
     } catch (error) {
-      status.textContent = 'The file could not be sent. Check your connection and try again.';
+      say('The file could not be sent. Check your connection and try again.');
     } finally {
-      $('file-input').disabled = false;
+      input.disabled = false;
     }
   }
 
-  $('file-input').addEventListener('change', (event) => {
-    const files = Array.from(event.target.files || []);
-    if (files.length) sendFiles(files);
-  });
   $('file-cancel').addEventListener('click', () => {
     send({ t: 'file_cancel' });
     $('file-prompt').hidden = true;

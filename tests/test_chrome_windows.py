@@ -10,11 +10,13 @@ localhost), as a sign-in is on another site than the page that wants it.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from test_chrome_frames import FrameSite
 from test_chrome_page import CHROME, browsers_on
@@ -22,7 +24,7 @@ from test_chrome_page import CHROME, browsers_on
 from adam.agent_tools import AgentTools
 from adam.chrome.launcher import ChromeOptions
 from adam.chrome.profiles import Profiles
-from adam.handoff import Desk
+from adam.handoff import Desk, live
 from adam.vault import Account, Vault
 
 _HEARS = (
@@ -70,7 +72,7 @@ PAGES = {
 <a id="link" href="{other}/signin" target="_blank">In a new tab</a>
 <button id="noopener">Without opener</button> <button id="blank-first">Blank first</button>
 <button id="app">App</button> <a id="app-link" href="zzadam-app://open" target="_blank">App link</a>
-<button id="alerting">Alerting</button>
+<button id="alerting">Alerting</button> <button id="later">Later</button>
 <p id="result">none</p>
 <script>
 const signIn = '{other}/signin';
@@ -81,6 +83,7 @@ document.getElementById('blank-first').onclick = () => {
   setTimeout(() => { opened.location = signIn; }, 300);
 };
 document.getElementById('app').onclick = () => window.open('zzadam-app://open');
+document.getElementById('later').onclick = () => setTimeout(() => window.open(signIn, 'signin'), 400);
 document.getElementById('alerting').onclick = () => window.open('{other}/alerting', 'alerting');
 </script>"""
     + _HEARS
@@ -230,6 +233,120 @@ class SignInTest(WindowsCase):
         self.assertEqual(await self.text("#result"), "signed in: ada")
         self.assertEqual(sorted(await self.listed()), ["main"])
         self.assertEqual(await self.pages(), [self.site.url + "/opener"])
+
+    async def test_a_window_that_opens_after_the_click_is_over_is_worked_in_too(self) -> None:
+        await self.open_the_opener()
+        self.assertNotIn("new_tab", await self.click("#later"))
+        await self.pages_become(sorted([self.site.url + "/opener", self.other + "/signin"]))
+        looked = await self.run_steps({"do": "snapshot"})
+        self.assertEqual(looked["steps"][0]["new_tab"]["tab"], "main-popup")
+        await self.run_steps(
+            {"do": "type", "selector": "#name", "text": "ada"},
+            {"do": "click", "selector": "#done"},
+            tab="main-popup",
+        )
+        self.assertEqual(await self.text("#result"), "signed in: ada")
+
+    async def test_a_window_handed_over_with_its_page_stays_in_front(self) -> None:
+        self.enterContext(mock.patch.object(self.tools, "_wait_seconds", 0.2))
+        await self.open_the_opener()
+        await self.open_late()
+        asked = await self.call("human_request", kind="authenticate", instructions="Sign in.")
+        self.assertEqual(asked["new_tab"]["tab"], "main-popup")
+        self.assertEqual(await self.state("main-popup"), ["visible", True])
+        self.assertEqual((await self.state("main"))[0], "hidden")
+        # It heard nothing of the page behind it coming to the front in between.
+        seen = await self.value("main-popup", "seen.join()")
+        self.assertNotIn("hidden", seen)
+        self.assertNotIn("blur", seen)
+        await self.desk_ends(asked["id"])
+
+        # One that is behind its page by the time a person is asked comes to the front.
+        await self.run_steps({"do": "click", "selector": "#link"})
+        await self.run_steps({"do": "read"})
+        asked = await self.call("human_request", kind="authenticate", instructions="Sign in.")
+        self.assertEqual((await self.state("main"))[0], "hidden")
+        await self.desk_ends(asked["id"])
+
+    async def open_late(self) -> None:
+        """Click in the opener, and wait for the tab that this opens once the click is over."""
+        await self.run_steps(
+            {
+                "do": "evaluate",
+                "expression": "document.getElementById('result').onclick = () =>"
+                f" setTimeout(() => window.open({json.dumps(self.other + '/signin')}), 300)",
+            },
+            {"do": "click", "selector": "#result"},
+        )
+        await self.pages_become(sorted([self.site.url + "/opener", self.other + "/signin"]))
+
+    async def test_the_page_behind_a_window_handed_over_does_not_claim_the_focus(self) -> None:
+        self.enterContext(mock.patch.object(self.tools, "_wait_seconds", 0.2))
+        await self.open_the_opener()
+        await self.open_late()
+        # This finds the window, but is no action that would sort out the focus.
+        looked = await self.run_steps(
+            {"do": "extract", "selector": "body", "fields": {"title": "text"}}
+        )
+        self.assertEqual(looked["steps"][0]["new_tab"]["tab"], "main-popup")
+        asked = await self.call("human_request", kind="authenticate", instructions="Sign in.")
+        tabs = self.tools.browser.tabs
+        self.assertEqual([page.emulates_focus for page in tabs.values()], [False, False])
+        self.assertEqual(await self.state("main-popup"), ["visible", True])
+        self.assertEqual(await self.state("main"), ["hidden", False])
+        await self.desk_ends(asked["id"])
+
+    async def test_the_page_comes_forward_where_its_window_cannot_be_followed(self) -> None:
+        self.enterContext(mock.patch.object(self.tools, "_wait_seconds", 0.2))
+        await self.open_the_opener()
+        await self.run_steps({"do": "click", "selector": "#link"})
+        await self.run_steps({"do": "read"}, tab="main-popup")
+        self.assertEqual((await self.state("main"))[0], "hidden")
+        start = live._Tab.start  # pyright: ignore[reportPrivateUsage]
+
+        async def only_the_page(tab: Any) -> None:
+            if tab.popup:
+                raise TimeoutError
+            await start(tab)
+
+        with mock.patch.object(live._Tab, "start", only_the_page):  # pyright: ignore[reportPrivateUsage]
+            asked = await self.call("human_request", kind="authenticate", instructions="Sign in.")
+        self.assertEqual(await self.state("main"), ["visible", True])
+        await self.desk_ends(asked["id"])
+
+    async def test_every_window_that_came_in_before_a_request_is_told_of(self) -> None:
+        self.enterContext(mock.patch.object(self.tools, "_wait_seconds", 0.2))
+        await self.open_the_opener()
+        await self.open_late()
+        page = self.tools.browser.tabs["main"]
+        take_up, looked = page.take_up_late_tabs, 0
+
+        async def and_one_more(**options: Any) -> None:
+            nonlocal looked
+            looked += 1
+            await take_up(**options)
+            if looked == 1:
+                # Another one opens while the first is taken up.
+                await page.session.send(
+                    "Runtime.evaluate",
+                    {"expression": "void window.open('/second')", "userGesture": True},
+                )
+                async with asyncio.timeout(10):
+                    while len(await page._tabs()) < 2:  # pyright: ignore[reportPrivateUsage]
+                        await asyncio.sleep(0.02)
+
+        with mock.patch.object(page, "take_up_late_tabs", and_one_more):
+            asked = await self.call("human_request", kind="authenticate", instructions="Sign in.")
+        names = [window["tab"] for window in asked["new_tabs"]]
+        self.assertEqual(names, ["main-popup", "main-popup-2"])
+        await self.desk_ends(asked["id"])
+
+    async def desk_ends(self, reference: str) -> None:
+        request = self.tools._requests[reference]  # pyright: ignore[reportPrivateUsage]
+        await self.tools.desk.cancel(request.handoff_id)
+        async with asyncio.timeout(10):
+            while self.tools.desk.holds(request.handoff_id):
+                await asyncio.sleep(0.02)
 
     async def test_a_call_to_a_window_that_has_closed_says_where_to_carry_on(self) -> None:
         await self.open_the_opener()

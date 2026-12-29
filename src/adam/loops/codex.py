@@ -26,7 +26,7 @@ from typing import Any, cast
 from ..config import CONFIG_FILE, DaemonConfig, ShellConfig, own_folder
 from ..wakeups import pending, start_waker, waker_running
 from .base import Answer, Gate, LoopError, NotYet, StopEvent, WakeError
-from .transcript import clip, keep_last, tail_entries
+from .transcript import clip, last_lines
 
 # What signs Codex in without a login it stored itself: an API key, or an
 # access token (`OPENAI_API_KEY` does not, in 0.173.0).
@@ -378,15 +378,15 @@ def recent_work(rollout: Path) -> str:
     item of the Responses API. Codex calls the format unstable, so anything
     unexpected is skipped rather than read.
     """
-    said: list[str] = []
-    for entry in tail_entries(rollout):
-        item = entry.get("payload")
-        if entry.get("type") != "response_item" or not isinstance(item, dict):
-            continue
-        at = str(entry.get("timestamp", ""))[11:16]
-        for text in _lines(cast(dict[str, Any], item)):
-            said.append(f"[{at}] {text}")
-    return keep_last(said)
+    return last_lines(rollout, _said_in)
+
+
+def _said_in(entry: dict[str, Any]) -> list[str]:
+    item = entry.get("payload")
+    if entry.get("type") != "response_item" or not isinstance(item, dict):
+        return []
+    at = str(entry.get("timestamp", ""))[11:16]
+    return [f"[{at}] {text}" for text in _lines(cast(dict[str, Any], item))]
 
 
 # Context Codex puts in the conversation as if the person had written it: the
