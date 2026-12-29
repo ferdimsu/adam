@@ -10,16 +10,18 @@ credential in the person's link: it gets the request's reference instead.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
-from collections.abc import Callable
+import time
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeIs, cast
 
 from .chrome.browser import MAIN_TAB, ChromeBrowser, TabClosed, TabLimit
 from .chrome.cdp import CDPError
-from .chrome.launcher import ChromeError
+from .chrome.launcher import ChromeError, memory_of_groups
 from .chrome.page import Page, PageError
 from .chrome.profiles import NAME, NAME_RULE, ProfileError, Profiles
 from .chrome.runner import Refused, Runner
@@ -104,7 +106,12 @@ _CLOSE_DESCRIPTION = (
 _TABS_DESCRIPTION = (
     "List the browser profiles and the tabs open in each, with every tab's address and "
     "title and whether a person has it right now. A tab that a page opened, such as a "
-    "sign-in window, says which tab that page is in (opened_by)."
+    "sign-in window, says which tab that page is in (opened_by). idle_minutes is how long "
+    "ago a tool or a person last used the tab. The profile's browser takes roughly memory_mb "
+    "megabytes or more, all its tabs together, where that is known. Listing does not touch the pages. "
+    "Close only tabs whose work you know is finished: one that looks idle may belong to a "
+    "subagent, hold a login or a form, or run a script you left in it. Do not close a "
+    "profile's last tab only to save memory: that can end its logins."
 )
 _CREATE_PROFILE_DESCRIPTION = (
     "Create a new, empty browser profile, with its own cookies and logins, to keep one "
@@ -198,6 +205,11 @@ class _TabState:
     behind_other_tabs: bool = False
     # The start of the browser this tab's caller last heard from.
     seen_generation: int = 0
+    # When the agent or a person last used it, by the monotonic clock.
+    used_at: float = field(default_factory=time.monotonic)
+    # Whether it was closed since, and how many calls have its lock or wait for it.
+    closed: bool = False
+    callers: int = 0
 
 
 class AgentTools:
@@ -235,6 +247,7 @@ class AgentTools:
         # The tabs the agent worked in, and those pages opened, the newest last.
         self._recent: list[_Key] = []
         profiles.on_opened = self._worked_in
+        desk.on_ended = self._person_finished
         self._toolbox = Toolbox(
             [
                 Tool(
@@ -434,6 +447,17 @@ class AgentTools:
             self._recent.remove(key)
         self._recent.append(key)
         del self._recent[:-_RECENT_TABS]
+        state = self._state(key)
+        state.used_at, state.closed = time.monotonic(), False
+        self._forget_unused()
+
+    def _forget_unused(self) -> None:
+        """Forget tabs that pages opened and that closed again before any call used them."""
+        running = self.profiles.running
+        for (profile, tab), state in tuple(self._tabs.items()):
+            used = state.callers or state.holder is not None or state.seen_generation
+            if not used and (profile not in running or tab not in running[profile].tabs):
+                del self._tabs[profile, tab]
 
     async def close(self) -> None:
         """Withdraw every open request, then quit every browser."""
@@ -463,8 +487,7 @@ class AgentTools:
         if save_files_to is not None and not isinstance(save_files_to, str):
             raise ToolError("INVALID_ARGUMENTS", "save_files_to must be a folder name.")
         folder = self._workspace_folder(save_files_to) if save_files_to is not None else None
-        state = self._state(key)
-        async with state.lock:
+        async with self._holding(key) as state:
             self._refuse_if_held(key)
             page = await self._page(key)
             opener = self._browser(key[0]).opened_by(key[1])
@@ -485,7 +508,10 @@ class AgentTools:
                 gone=gone,
                 keep=lambda name, host, value: self._keep(key, name, host, value),
             )
-            result = await runner.run(parsed)
+            try:
+                result = await runner.run(parsed)
+            finally:
+                state.used_at = time.monotonic()
             data = result.data
             if gone is not None and page.session.closed:
                 data = {**data, "tab_closed": gone}
@@ -641,24 +667,43 @@ class AgentTools:
         key = self._key(profile, tab)
         self._refuse_if_held(key)
         browser = self._browser(key[0])
-        async with self._state(key).lock:
+        async with self._holding(key) as state:
             self._refuse_if_held(key)
             closed = await browser.close_tab(key[1])
-            self._tabs.pop(key, None)
+            state.behind_other_tabs, state.seen_generation = False, 0
+            state.closed = True
         return ToolResult(
             {"closed": closed, "profile": key[0], "tab": key[1], "browser_running": browser.is_open}
         )
 
     async def _list(self) -> ToolResult:
+        browsers = list(self.profiles.running.values())
+        addresses: dict[Page, dict[str, str]] = {}
+        for found in await asyncio.gather(*(browser.addresses() for browser in browsers)):
+            addresses |= found
+        groups = {browser.process_group for browser in browsers} - {None}
+        # Not on the event loop, which times the pointer and the keys in other tabs.
+        memory = await asyncio.to_thread(memory_of_groups, cast(set[int], groups))
+        # From here on nothing is waited for, so what is listed is true at one moment.
         running = self.profiles.running
+        now = time.monotonic()
+        handed = {
+            self._requests[state.holder].page
+            for key, state in self._tabs.items()
+            if state.holder is not None and self._person_has(key)
+        }
         listed: list[dict[str, Any]] = []
         for name in self.profiles.names:
             browser = running.get(name)
             tabs: list[dict[str, Any]] = []
             for tab, page in sorted(browser.tabs.items()) if browser is not None else []:
-                state = self._tabs.get((name, tab))
-                held = state is not None and state.holder is not None
-                listed_tab = {"name": tab, **await _where(page), "person_has_it": held}
+                listed_tab: dict[str, Any] = {
+                    "name": tab,
+                    # Blank for one opened while the browser was asked.
+                    **addresses.get(page, {"url": "", "title": ""}),
+                    "person_has_it": self._person_has((name, tab)),
+                    "idle_minutes": int(self._idle((name, tab), page, handed, now) / 60),
+                }
                 if browser is not None and (opener := browser.opened_by(tab)) is not None:
                     listed_tab["opened_by"] = opener
                 tabs.append(listed_tab)
@@ -668,10 +713,47 @@ class AgentTools:
                 "running": browser is not None,
                 "tabs": tabs,
             }
+            if browser is not None and browser.process_group in memory:
+                entry["memory_mb"] = memory[browser.process_group]
             if (proxy := self.profiles.proxy_name(name)) is not None:
                 entry["proxy"] = proxy
             listed.append(entry)
         return ToolResult({"profiles": listed})
+
+    def _idle(self, key: _Key, page: Page, handed: set[Page | None], now: float) -> float:
+        """For how many seconds neither a tool nor a person has used an open tab.
+
+        `handed` are the pages people have. Whoever has a page works in the
+        windows it opened too.
+        """
+        state = self._state(key)
+        if state.lock.locked() or not handed.isdisjoint(self._browser(key[0]).openers(page)):
+            return 0.0
+        return now - state.used_at
+
+    def _person_has(self, key: _Key) -> bool:
+        """Whether a person has the tab now.
+
+        It only looks: a request that ended while nobody waited is left as it
+        is until the tab is used again, since taking the tab back changes how
+        its page's dialogs and windows are handled.
+        """
+        state = self._tabs.get(key)
+        if state is None or state.holder is None:
+            return False
+        handoff = self.desk.get(self._requests[state.holder].handoff_id)
+        return handoff is not None and handoff.status in _OPEN
+
+    def _person_finished(self, handoff: Handoff) -> None:
+        """A request ended: its tab, and the windows its page opened, were in use until now."""
+        request = self._requests.get(handoff.reference)
+        if request is None or request.key is None:
+            return
+        profile = request.key[0]
+        browser = self.profiles.running.get(profile)
+        for tab, page in browser.tabs.items() if browser is not None else ():
+            if browser is not None and request.page in browser.openers(page):
+                self._state((profile, tab)).used_at = time.monotonic()
 
     async def _create_profile(self, name: Any) -> ToolResult:
         try:
@@ -709,6 +791,23 @@ class AgentTools:
 
     def _state(self, key: _Key) -> _TabState:
         return self._tabs.setdefault(key, _TabState())
+
+    @contextlib.asynccontextmanager
+    async def _holding(self, key: _Key) -> AsyncGenerator[_TabState]:
+        """The tab's state, locked for one action.
+
+        The state of a tab that was closed is forgotten only once no call waits
+        for it: one that does opens the tab again, under the same lock.
+        """
+        state = self._state(key)
+        state.callers += 1
+        try:
+            async with state.lock:
+                yield state
+        finally:
+            state.callers -= 1
+            if state.closed and not state.callers and self._tabs.get(key) is state:
+                del self._tabs[key]
 
     def _browser(self, profile: str) -> ChromeBrowser:
         try:
@@ -829,8 +928,7 @@ class AgentTools:
             handoff = await self._open(None, None, kind, instructions)
             return await self._outcome(self._remember(handoff, None, None))
         key = self._key(profile, tab)
-        state = self._state(key)
-        async with state.lock:
+        async with self._holding(key) as state:
             self._refuse_if_held(key)
             page = await self._page(key)
             _hand(page, to_person=True)
@@ -908,8 +1006,7 @@ class AgentTools:
                 message += " " + self._closed_note(request.key, opener)
             else:
                 message += _BROWSER_BACK
-            state = self._state(request.key)
-            async with state.lock:
+            async with self._holding(request.key) as state:
                 try:
                     await request.page.session.send("Page.bringToFront")
                     state.behind_other_tabs = False
@@ -945,15 +1042,6 @@ class AgentTools:
         if request.page is not None:
             _hand(request.page, to_person=False)
             state.behind_other_tabs = True
-
-
-async def _where(page: Page) -> dict[str, str]:
-    """A tab's address and title, or blanks if it does not say in time."""
-    try:
-        location = await asyncio.wait_for(page.location(), 3)
-    except (PageError, CDPError, TimeoutError):
-        return {"url": "", "title": ""}
-    return {"url": location.get("url", ""), "title": location.get("title", "")}
 
 
 def _hand(page: Page, *, to_person: bool) -> None:

@@ -157,6 +157,27 @@ class ChromeBrowser:
         opener = self._openers.get(tab)
         return opener[0] if opener is not None else None
 
+    def openers(self, page: Page) -> list[Page]:
+        """The page itself, the one that opened it, the one that opened that, and so on."""
+        found = [page]
+        while (opener := self._opened_from.get(found[-1])) is not None:
+            found.append(opener)
+        return found
+
+    @property
+    def process_group(self) -> int | None:
+        """The browser's process group, another one after each start; None while it is closed."""
+        return self._chrome.process_group if self._chrome is not None and self.is_open else None
+
+    async def addresses(self) -> dict[Page, dict[str, str]]:
+        """The address and title of each open tab, blank where the browser does not say.
+
+        The browser's own process answers, so nothing runs in a page for it and
+        a page that hangs has an answer too (Chromium 156).
+        """
+        pages = list(self.tabs.values())
+        return dict(zip(pages, await asyncio.gather(*map(_address, pages))))
+
     async def page(self, tab: str = MAIN_TAB) -> Page:
         """The page of a tab, opening the tab, and the browser, when needed.
 
@@ -361,6 +382,18 @@ class ChromeBrowser:
             page.close()
         if chrome is not None:
             await chrome.close()
+
+
+async def _address(page: Page) -> dict[str, str]:
+    session = page.session
+    try:
+        answer = await session.connection.send(
+            "Target.getTargetInfo", {"targetId": session.target_id}, timeout=3.0
+        )
+    except (CDPError, TimeoutError):
+        return {"url": "", "title": ""}
+    # The browser calls a page without a title by its address.
+    return {"url": answer["targetInfo"]["url"], "title": answer["targetInfo"]["title"]}
 
 
 async def _viewport(session: Session) -> tuple[int, int] | None:

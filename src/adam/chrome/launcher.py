@@ -23,6 +23,7 @@ import socket
 import sys
 import zoneinfo
 from collections import deque
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -92,6 +93,33 @@ def find_chrome() -> Path:
         f"Google Chrome was not found. Install it, or set {CHROME_VARIABLE} to the "
         "executable of a Chromium-family browser."
     )
+
+
+def memory_of_groups(groups: Collection[int], processes: Path = Path("/proc")) -> dict[int, int]:
+    """Roughly the memory of each process group in megabytes; nothing without Linux's /proc.
+
+    From the counters Linux keeps anyway: the browser and its pages are not
+    asked, and `status` is read rather than `smaps`, which would hold up a
+    process that is changing its memory. It is the sum of what each process
+    holds that no file is behind (`RssAnon`). The program itself and memory
+    made to be shared are left out; the little that processes still share with
+    the one they were forked from counts for each. For a browser the sum is
+    less than it takes (Chromium 156: 934 MB of 1,133). It reads files of
+    every process, so call it off the event loop.
+    """
+    kilobytes: dict[int, int] = {}
+    for folder in processes.glob("[0-9]*") if groups else ():
+        try:
+            # After the name, which may hold spaces and brackets: state, parent, group.
+            group = int((folder / "stat").read_text().rpartition(")")[2].split()[2])
+            if group not in groups:
+                continue
+            for line in (folder / "status").read_text().splitlines():
+                if line.startswith("RssAnon:"):
+                    kilobytes[group] = kilobytes.get(group, 0) + int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            continue  # It ended meanwhile.
+    return {group: size // 1024 for group, size in kilobytes.items()}
 
 
 class Chrome:
@@ -173,6 +201,11 @@ class Chrome:
         """Whether the browser can be used: its process lives and the connection is open."""
         return self._process.alive and not self.connection.closed
 
+    @property
+    def process_group(self) -> int:
+        """The process group the browser and its helpers run in."""
+        return self._process.pid
+
     async def close(self) -> None:
         """Quit the browser and wait until it and its helper processes are gone."""
         if self._closed:
@@ -249,6 +282,10 @@ class _Process:
         except OSError as error:
             raise ChromeError(f"{executable} could not be started: {error}") from error
         return cls(process, executable.name)
+
+    @property
+    def pid(self) -> int:
+        return self._process.pid
 
     @property
     def alive(self) -> bool:

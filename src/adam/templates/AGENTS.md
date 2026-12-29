@@ -150,7 +150,13 @@ sessions, so open pages, cookies and logins carry over.
   do not show. When a site offers its app, choose its version in the browser
   instead.
 - `browser_close` closes a tab. Close the ones you no longer need, since only
-  a limited number can be open; `browser_tabs` shows what is open.
+  a limited number can be open and each takes memory. `browser_tabs` shows
+  what is open, how long each tab has been idle and roughly how much memory
+  each profile's browser takes. Close only tabs whose work you know is finished:
+  one that looks idle may belong to a subagent, hold a login or a form, or
+  run a script you left in it. Do not close a profile's last tab only to save
+  memory: that quits its browser and ends logins that last only as long as it
+  runs, and a site notices an account that signs in again and again.
 - A step that fails with `INPUT_NOT_RECEIVED` sent its clicks or keys, but
   the page never got them. Do the step once more first: right after the
   browser has started, the first input is sometimes lost. If it fails again,
