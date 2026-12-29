@@ -17,7 +17,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-image="${ADAM_IMAGE:-adam-daemon:chromium}"
+image="$("$root/deploy/cell/cell.sh" images | head -n 1)"
 
 # The checkout is mounted read-only and copied, so that nothing the tests
 # write lands in it.

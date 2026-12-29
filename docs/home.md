@@ -38,8 +38,12 @@ started it yet, use `adam start one` instead.
 
 The shipped instructions describe an agent running a web business. Replace
 the opening role paragraph in **`DIR/home/AGENTS.md`** with your project
-brief. Keep the sections on tools, memory and handling secrets. For work
-with customers, state which messages the agent can send, which changes it
+brief. A line that starts with `<!-- adam:` marks where Adam's part of the
+file begins, with the sections on tools, memory and handling secrets.
+Write above that line. Each start replaces what is below it with the
+text of the version that starts. If you edit that part, Adam leaves the
+whole file alone and says so, and you take over changes from new versions
+yourself. For work with customers, state which messages the agent can send, which changes it
 can deploy and what needs your review. Use account permissions to enforce
 those limits.
 

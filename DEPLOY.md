@@ -116,16 +116,51 @@ Open the link on your laptop. For local Docker, open it directly.
 
 | Command | Effect |
 |---|---|
-| `adam status` | List managed agents and container states. |
+| `adam status` | List managed agents, container states and versions. |
 | `adam logs one --follow` | Follow daemon output. Keep it private because it can contain desk links. |
 | `adam stop one` | Stop the agent and keep its files. |
 | `adam start one` | Start a stopped agent with saved settings. |
 | `adam restart one` | Check and apply settings. Starts a fresh conversation. |
-| `adam update one` | Rebuild from the current checkout and restart a running agent. |
+| `adam update one` | Move a running agent to the checkout's version. Without a name, all running agents. |
 
-To upgrade, run `git pull --ff-only` in the checkout first, then
-`adam update one` for each agent. After a restart or reboot, attach and
-send a message to resume work. [What survives a restart](docs/manager.md#after-a-restart).
+After a restart, an update or a reboot, attach and send a message to
+resume work. [What survives a restart](docs/manager.md#after-a-restart).
+
+## Updating
+
+A running agent keeps its version until you update or restart it. A
+stopped one starts on the version in the checkout.
+Choose a version in the checkout, then move one agent and watch it work
+before you move the rest.
+
+```bash
+git pull --ff-only
+adam status
+adam update one
+adam update
+```
+
+An update builds the new version and checks it while the agent still
+runs. It then stops the agent, which ends its current turn, background
+jobs and open requests for a person, and starts the new version. If that
+does not come up, Adam starts the old containers again as they were and
+prints the reason. `adam update` without a name stops at the first agent
+that fails.
+
+Sign-ins, browser profiles, the vault, the wiki and the workspace stay.
+Your text in [`AGENTS.md`](docs/home.md#choose-a-role) stays too, while
+Adam's part follows the version that starts. A version that cannot do
+that yet, such as 0.1.0, may be left with the newer text when an update goes
+back to it.
+
+To return to an earlier release later, check it out with
+`git checkout TAG` and update again. This works for releases that have
+`adam update`, as long as they can read the vault and proxy files the
+newer one wrote.
+
+Old images stay on disk. List them with `docker images 'adam-*'` and
+remove those you no longer need with `docker image rm`. Docker refuses
+to remove an image that a container uses.
 
 ## Troubleshooting
 

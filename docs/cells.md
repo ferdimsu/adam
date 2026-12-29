@@ -67,12 +67,59 @@ the same host, change `[handoff] port` in its home settings before `up`.
 | `up --cell DIR --name NAME` | Check mounts, settings, images and network, then start the daemon and loop. |
 | `status --name NAME` | Inspect the containers, network, image, runtime and terminal session. |
 | `links --name NAME --follow` | Follow private daemon logs and desk links. |
+| `ready --name NAME` | Wait until the loop runs and reaches the daemon, or fail with their last output. |
 | `down --name NAME` | Stop the loop before the daemon, remove containers and network, keep the folder. |
+| `images` | Print the names of this checkout's two images. |
 
 `up --dry-run` runs checks in temporary containers and prints the commands.
 It can create missing state and loop folders. With `--settings FILE`, it
 checks proposed settings even while the agent runs. Treat the output as
 sensitive if you supply private environment variables or mounts.
+
+### Updating a cell
+
+Build the new version, set the running containers aside, and start new ones
+in their place. `init --instructions` brings Adam's part of `AGENTS.md` up
+to date. Repeat the options of your last `up`.
+
+```bash
+"$cell" build &&
+"$cell" down --keep --name manual &&
+"$cell" adam --cell "$dir" init --instructions &&
+"$cell" up --cell "$dir" --name manual &&
+"$cell" ready --name manual
+```
+
+If the cell has a `daemon-image` file, write the new daemon image's name
+there before `init`. Otherwise the cell keeps its old daemon. Put the old
+name back if you return to the old containers.
+
+If all of that succeeds, run `"$cell" forget --name manual` to remove the old
+containers. If that fails, keep the new cell and run `forget` again. If a
+step from `down --keep` to `ready` fails, go back. Remove the new containers
+and bring back the old ones, still stopped:
+
+```bash
+"$cell" restore --stopped --name manual
+```
+
+Put back the old `daemon-image` and settings if you changed them. Then
+bring back the old version's part of `AGENTS.md` and start the old
+containers on their old images:
+
+```bash
+"$cell" adam --cell "$dir" init --instructions &&
+"$cell" restore --name manual &&
+"$cell" ready --name manual
+```
+
+Leave out the first of these commands when you go back to a version that
+does not know it, such as 0.1.0. Adam's part of `AGENTS.md` may then stay
+the newer version's.
+
+If `down --keep` says that containers are set aside already, an earlier
+update was left open. If the cell works, run `forget` and start over.
+Otherwise go back as above.
 
 ### Signing the loop in
 
@@ -87,7 +134,10 @@ For a program controlling Claude Code, see [streamed mode](programs.md).
 ## Images
 
 The [loop image](../deploy/cell/loop.Dockerfile) pins both model clients
-in its build arguments. Rebuild after changing versions. The
+in its build arguments. Both images are named after Adam's version and a
+hash of the files they are built from, such as `adam-loop:0.1.0-3f9a2c1b4d5e`,
+so a new version never replaces the images an older cell runs on. Names
+you choose yourself need a new tag for each version. The
 [daemon image](../deploy/cell/daemon.Dockerfile) runs Debian Chromium on
 Xvfb with Openbox. Its entrypoint uses tini to signal the daemon first.
 The daemon has up to 60 seconds to close browsers before shutdown.

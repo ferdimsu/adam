@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,17 @@ _spec = importlib.util.spec_from_file_location("adam_cell_preflight", _CELL_FOLD
 assert _spec is not None and _spec.loader is not None
 preflight: Any = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(preflight)
+
+
+def _version() -> str:
+    """This checkout's version of Adam, as cell.sh ends its images' names with it."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ADAM_")}
+    names = subprocess.run(["bash", str(_CELL), "images"], env=env, capture_output=True, text=True, check=True)
+    return names.stdout.split()[1].removeprefix("adam-loop:")
+
+
+VERSION = _version() if shutil.which("bash") else ""
+DAEMON = f"adam-daemon:chromium-{VERSION}"
 
 # What a home for a cell has under [daemon]: the daemon's name on the cell's network.
 ON_NETWORK = '[daemon]\nhost = "daemon"\nallow_remote = true\n'
@@ -229,11 +242,14 @@ _DOCKER = """#!/bin/sh
 case "$1" in
   image)
     for image in "$@"; do
-      [ "$image" != "${MISSING_IMAGE-}" ] || exit 1
+      [ "$image" != "${MISSING_IMAGE-}" ] || { echo "${IMAGE_ERROR-Error response from daemon: No such image: $image}" >&2; exit 1; }
     done
     case "$*" in *Architecture*) echo "${IMAGE_PLATFORM-linux/arm64}" ;; esac ;;
   container)
-    [ -n "${CONTAINER_RUNNING-}" ] || exit 1
+    case "$*" in
+      *"{{.Image}} t-daemon") echo "sha256:$RUNNING_DAEMON"; exit ;;
+    esac
+    [ -n "${CONTAINER_RUNNING-}" ] || { echo "Error response from daemon: No such container" >&2; exit 1; }
     case "$*" in *Running*) echo "$CONTAINER_RUNNING" ;; esac ;;
   network)
     case "$2" in
@@ -255,6 +271,7 @@ case "$1" in
       *) echo daemon ;;
     esac ;;
   build) ;;
+  ps) [ -z "${RUNNING_DAEMON-}" ] || printf '%s\\n' t-loop t-daemon-previous t-daemon ;;
   *) echo "docker stand-in: unexpected docker $*" >&2; exit 2 ;;
 esac
 """
@@ -456,7 +473,7 @@ class CellUpTest(_WithDocker):
         self.assertEqual(daemon[daemon.index("--network-alias") + 1], "daemon")
         self.assertEqual([daemon[i + 1] for i, word in enumerate(daemon) if word == "--publish"], ["127.0.0.1:8766:8766"])
         # The options end before the image, so that none can take it for its value.
-        self.assertEqual(daemon[-8:], ["--", "adam-daemon:chromium", "adam", "serve", "--home", home, "--listen", "0.0.0.0"])
+        self.assertEqual(daemon[-8:], ["--", DAEMON, "adam", "serve", "--home", home, "--listen", "0.0.0.0"])
         # What keeps the browser's profiles whole: time to quit, and a host name that stays.
         self.assertEqual(daemon[daemon.index("--stop-timeout") + 1], "60")
         self.assertEqual(daemon[daemon.index("--hostname") + 1], "t-daemon")
@@ -504,7 +521,7 @@ class CellUpTest(_WithDocker):
         result = self.up()
         self.assertIn("daemon-options says (5 words)", result.stderr)
         daemon, loop = self.started()
-        image = daemon.index("adam-daemon:chromium")
+        image = daemon.index(DAEMON)
         own = ["--env", "BROWSER_SETTING=a value with spaces", "--volume", f"{self.folder}/a folder:/etc/browser:ro"]
         self.assertEqual(daemon[image - 6 : image], [*own, "--memory=4g", "--"])
         self.assertNotIn("--memory=4g", loop)
@@ -520,7 +537,7 @@ class CellUpTest(_WithDocker):
         self.up()
         daemon, _ = self.started()
         self.assertEqual(daemon[daemon.index("--env") + 1], "--")
-        self.assertEqual(daemon[daemon.index("--env") + 2], "adam-daemon:chromium")
+        self.assertEqual(daemon[daemon.index("--env") + 2], DAEMON)
 
     def test_a_cell_without_options_of_its_own_says_nothing_about_them(self) -> None:
         self.assertNotIn("daemon-options", self.up().stderr)
@@ -594,7 +611,7 @@ class CellUpTest(_WithDocker):
         self.up(IMAGE_PLATFORM="linux/amd64", ADAM_BASE_IMAGE="registry.example/browser:7")
         daemon, loop = self.started()
         self.assertEqual(daemon[daemon.index("--platform") + 1], "linux/amd64")
-        self.assertIn("adam-daemon:browser-7", daemon)
+        self.assertTrue(any(word.startswith("adam-daemon:browser-7-") for word in daemon))
         self.assertNotIn("--platform", loop)
         (check,) = (call for call in self.docker("run") if "/opt/adam-daemon/preflight.py" in call)
         self.assertEqual(check[check.index("--platform") + 1], "linux/amd64")
@@ -665,7 +682,7 @@ class CellDownTest(unittest.TestCase):
 
     def test_the_cells_containers_and_network_are_removed(self) -> None:
         removed, _ = self.down(ON_NETWORK="t", NETWORK_LABEL="t")
-        self.assertEqual(removed, ["t-loop", "t-daemon"])
+        self.assertEqual(removed, ["t-loop", "t-daemon", "t-loop-previous", "t-daemon-previous"])
 
     def test_containers_on_a_network_cell_sh_did_not_make_are_left_alone(self) -> None:
         removed, said = self.down(ON_NETWORK="t", NETWORK_LABEL="")
@@ -681,9 +698,184 @@ class CellDownTest(unittest.TestCase):
     def test_containers_whose_network_is_gone_are_removed(self) -> None:
         # Docker removes a network whose containers are stopped; they still name it.
         removed, _ = self.down(ON_NETWORK="t")
-        self.assertEqual(removed, ["t-loop", "t-daemon"])
+        self.assertEqual(removed, ["t-loop", "t-daemon", "t-loop-previous", "t-daemon-previous"])
         removed, _ = self.down(ON_NETWORK="")
         self.assertEqual(removed, [])
+
+
+# The containers of a cell `t` as files in the folder $CELLS: a file named after
+# each, holding `running` or `exited`. `docker exec` answers $LOOP_STATE.
+_DOCKER_SWAP = """#!/bin/sh
+echo "$*" >> "$DOCKER_CALLS"
+for last in "$@"; do :; done
+case "$1" in
+  container)
+    [ "$last" != "${UNKNOWN:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    [ -e "$CELLS/$last" ] || { echo "Error response from daemon: No such container: $last" >&2; exit 1; }
+    case "$*" in
+      *RestartCount*) [ "$(cat "$CELLS/$last")" = running ] && echo "true ${RESTARTS:-0}" || echo "false 0" ;;
+      *NetworkSettings*) [ "$last" = "${FOREIGN:-}" ] || echo yes ;;
+    esac ;;
+  network) case "$*" in *Labels*|*.Name*) echo t ;; esac ;;
+  stop) [ -n "${KEEP_STATES:-}" ] || echo exited > "$CELLS/$last"; [ "$last" != "${STOP_FAILS:-}" ] || exit 1 ;;
+  start) [ -e "$CELLS/$last" ] && { [ -n "${KEEP_STATES:-}" ] || echo running > "$CELLS/$last"; } ;;
+  rm) [ "$last" = "${RM_FAILS:-}" ] || rm "$CELLS/$last" ;;
+  rename) [ ! -e "$CELLS/$3" ] && mv "$CELLS/$2" "$CELLS/$3" ;;
+  exec)
+    case "$*" in *capture-pane*) echo "the loop said this"; exit ;; esac
+    # One word a look, the last one from then on.
+    looks="$(cat "$DOCKER_CALLS.looks" 2>/dev/null || echo 0)"
+    echo $((looks + 1)) > "$DOCKER_CALLS.looks"
+    set -- $LOOP_STATE
+    while [ "$looks" -gt 0 ] && [ $# -gt 1 ]; do shift; looks=$((looks - 1)); done
+    echo "$1" ;;
+  logs) echo "the daemon said this" ;;
+esac
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "cell.sh needs bash")
+class CellSwapTest(unittest.TestCase):
+    """A cell's containers set aside for others, taken back, or let go."""
+
+    def setUp(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="adam-cell-swap-")).resolve()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        (folder / "docker").write_text(_DOCKER_SWAP)
+        (folder / "docker").chmod(0o755)
+        # Without the waits between two looks.
+        (folder / "sleep").write_text("#!/bin/sh\n")
+        (folder / "sleep").chmod(0o755)
+        self.cells = folder / "cells"
+        self.cells.mkdir()
+        self.calls = folder / "calls"
+        self.env = os.environ | {
+            "PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '')}",
+            "DOCKER_CALLS": str(self.calls),
+            "CELLS": str(self.cells),
+        }
+        self.have("daemon", "loop")
+
+    def have(self, *parts: str, state: str = "running") -> None:
+        for part in parts:
+            (self.cells / f"t-{part}").write_text(f"{state}\n")
+
+    def there(self) -> dict[str, str]:
+        return {path.name.removeprefix("t-"): path.read_text().strip() for path in self.cells.iterdir()}
+
+    def cell_sh(self, *arguments: str, status: int = 0, **env: str) -> str:
+        result = subprocess.run(
+            ["bash", str(_CELL), *arguments, "--name", "t"],
+            env=self.env | env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
+        return result.stdout + result.stderr
+
+    def test_what_was_set_aside_comes_back_in_place_of_the_new(self) -> None:
+        self.cell_sh("down", "--keep")
+        self.assertEqual(self.there(), {"daemon-previous": "exited", "loop-previous": "exited"})
+        self.assertNotIn("network rm", self.calls.read_text())
+        self.have("daemon", "loop", state="new")
+        self.cell_sh("restore")
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running"})
+        starts = [line for line in self.calls.read_text().splitlines() if line.startswith("start ")]
+        self.assertEqual(starts, ["start t-daemon", "start t-loop"])
+
+    def test_what_was_set_aside_can_be_let_go(self) -> None:
+        self.cell_sh("down", "--keep")
+        self.have("daemon", "loop")
+        self.cell_sh("forget")
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running"})
+        self.cell_sh("down", "--keep")
+        self.cell_sh("down")
+        self.assertEqual(self.there(), {})
+
+    def test_a_stop_that_fails_half_way_can_be_taken_back(self) -> None:
+        for part in ("loop", "daemon"):
+            self.cell_sh("down", "--keep", status=1, STOP_FAILS=f"t-{part}")
+            self.cell_sh("restore")
+            self.assertEqual(self.there(), {"daemon": "running", "loop": "running"})
+
+    def test_a_swap_cut_off_at_any_step_leads_back_to_the_original_containers(self) -> None:
+        old = {"daemon": "old", "loop": "old"}
+        for there in (
+            old,
+            {"loop-previous": "old", "daemon": "old"},
+            {"loop-previous": "old", "daemon-previous": "old"},
+            {"loop-previous": "old", "daemon-previous": "old", "daemon": "new"},
+            {"loop-previous": "old", "daemon-previous": "old", "daemon": "new", "loop": "new"},
+            # A restore that was cut off itself.
+            {"loop": "old", "daemon-previous": "old", "daemon": "new"},
+            {"loop": "old", "daemon-previous": "old"},
+        ):
+            with self.subTest(there=there):
+                for path in self.cells.iterdir():
+                    path.unlink()
+                for part, state in there.items():
+                    self.have(part, state=state)
+                if any(part.endswith("previous") for part in there):
+                    self.assertIn("set aside already", self.cell_sh("down", "--keep", status=1))
+                    self.assertEqual(self.there(), there)
+                self.cell_sh("restore", KEEP_STATES="1")
+                self.assertEqual(self.there(), old)
+
+    def test_half_a_cell_is_not_set_aside(self) -> None:
+        (self.cells / "t-loop").unlink()
+        self.assertIn("no whole cell", self.cell_sh("down", "--keep", status=1))
+        self.assertEqual(self.there(), {"daemon": "running"})
+
+    def test_docker_not_answering_is_not_taken_for_a_container_that_is_gone(self) -> None:
+        self.cell_sh("down", "--keep")
+        self.have("daemon", "loop", state="new")
+        there = self.there()
+        for part in ("loop-previous", "daemon-previous", "loop"):
+            for command in ("restore", "forget"):
+                self.assertIn("did not say", self.cell_sh(command, status=1, UNKNOWN=f"t-{part}"))
+                self.assertEqual(self.there(), there)
+
+    def test_a_stop_docker_is_still_at_does_not_undo_the_start(self) -> None:
+        # As after Ctrl+C in `docker stop`: the client is gone, Docker goes on.
+        self.cell_sh("restore", "--stopped")
+        self.assertEqual(self.there(), {"daemon": "exited", "loop": "exited"})
+        self.cell_sh("restore")
+        calls = self.calls.read_text().splitlines()
+        self.assertLess(calls.index("stop t-daemon"), calls.index("start t-daemon"))
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running"})
+
+    def test_a_cell_can_be_brought_back_without_starting_it(self) -> None:
+        self.cell_sh("down", "--keep")
+        self.have("daemon", "loop", state="new")
+        self.cell_sh("restore", "--stopped")
+        self.assertEqual(self.there(), {"daemon": "exited", "loop": "exited"})
+        self.cell_sh("restore")
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running"})
+
+    def test_letting_go_fails_where_a_container_stays(self) -> None:
+        self.have("loop-previous", "daemon-previous", state="old")
+        self.assertIn("t-daemon-previous is still there", self.cell_sh("forget", status=1, RM_FAILS="t-daemon-previous"))
+        self.assertEqual(len(self.there()), 4)
+
+    def test_a_confirmed_swap_is_not_taken_back(self) -> None:
+        self.have("loop-previous", state="old")
+        self.assertIn("forget", self.cell_sh("restore", status=1))
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running", "loop-previous": "old"})
+
+    def test_another_cells_container_in_the_way_stops_a_swap_before_it_begins(self) -> None:
+        self.have("loop-previous", state="foreign")
+        for command in (["down", "--keep"], ["restore"], ["forget"]):
+            self.assertIn("t-loop-previous is not on the network", self.cell_sh(*command, status=1, FOREIGN="t-loop-previous"))
+        self.assertEqual(self.there(), {"daemon": "running", "loop": "running", "loop-previous": "foreign"})
+
+    def test_ready_waits_for_a_loop_that_stays_up(self) -> None:
+        self.assertIn("is ready", self.cell_sh("ready", LOOP_STATE="runs"))
+        for state, why in (("ended", "the loop ended"), ("starting runs runs runs ended", "the loop ended"), ("starting", "did not start within 0 seconds")):
+            Path(f"{self.calls}.looks").unlink()
+            said = self.cell_sh("ready", status=1, LOOP_STATE=state,
+                                **({"ADAM_READY_SECONDS": "0"} if state == "starting" else {}))
+            self.assertIn(why, said)
+            self.assertIn("the daemon said this", said)
+            self.assertIn("the loop said this", said)
+        self.assertIn("t-daemon does not stay up", self.cell_sh("ready", status=1, LOOP_STATE="runs", RESTARTS="1"))
 
 
 @unittest.skipUnless(shutil.which("bash"), "cell.sh needs bash")
@@ -704,13 +896,13 @@ class CellBuildTest(_WithDocker):
         result = self.cell_sh("build")
         self.assertEqual(result.returncode, 0, result.stderr)
         daemon, loop = self.builds()
-        self.assertEqual(daemon[daemon.index("--tag") + 1], "adam-daemon:chromium")
+        self.assertEqual(daemon[daemon.index("--tag") + 1], DAEMON)
         self.assertEqual(daemon[daemon.index("--file") + 1], str(_CELL_FOLDER / "daemon.Dockerfile"))
         self.assertNotIn("--build-arg", daemon)
         self.assertNotIn("--platform", daemon)
-        self.assertTrue(loop[loop.index("--tag") + 1].startswith("adam-loop:claude-code-"))
+        self.assertEqual(loop[loop.index("--tag") + 1], f"adam-loop:{VERSION}")
         self.assertEqual(loop[loop.index("--file") + 1], str(_CELL_FOLDER / "loop.Dockerfile"))
-        self.assertIn("Built adam-daemon:chromium.", result.stdout)
+        self.assertIn(f"Built {DAEMON}.", result.stdout)
 
     def test_the_daemons_image_can_be_built_on_another_image(self) -> None:
         for base, tag in (
@@ -723,13 +915,54 @@ class CellBuildTest(_WithDocker):
         ):
             with self.subTest(base=base):
                 self.calls.unlink(missing_ok=True)
+                digest = hashlib.sha256(base.encode()).hexdigest()[:8]
                 result = self.cell_sh("build", ADAM_BASE_IMAGE=base, ADAM_DAEMON_PLATFORM="linux/amd64")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 daemon, loop = self.builds()
                 self.assertEqual(daemon[daemon.index("--build-arg") + 1], f"BASE_IMAGE={base}")
                 self.assertEqual(daemon[daemon.index("--platform") + 1], "linux/amd64")
-                self.assertEqual(daemon[daemon.index("--tag") + 1], f"adam-daemon:{tag}")
+                self.assertEqual(daemon[daemon.index("--tag") + 1], f"adam-daemon:{tag}-{digest}-{VERSION}")
                 self.assertNotIn("--platform", loop)
+
+    def test_an_image_the_build_changes_gets_a_new_name(self) -> None:
+        root = self.folder / "checkout"
+        source = _CELL_FOLDER.parent.parent
+        shutil.copytree(source / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(_CELL_FOLDER, root / "deploy/cell")
+        for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE", ".python-version"):
+            shutil.copy(source / name, root / name)
+        project = tomllib.loads((source / "pyproject.toml").read_text())["project"]["version"]
+
+        def names() -> list[str]:
+            result = subprocess.run(["bash", str(root / "deploy/cell/cell.sh"), "images"],
+                                    env=self.env, capture_output=True, text=True, check=True)
+            return result.stdout.split()
+
+        seen = [names()]
+        self.assertRegex(seen[0][0], rf"^adam-daemon:chromium-{project}-[0-9a-f]{{12}}$")
+        self.assertRegex(seen[0][1], rf"^adam-loop:{project}-[0-9a-f]{{12}}$")
+        self.assertEqual(seen[0][1], f"adam-loop:{VERSION}")
+        (root / "src/adam/__pycache__").mkdir()
+        (root / "src/adam/__pycache__/cli.pyc").write_text("")
+        (root / "deploy/cell/seccomp/README.md").write_text("not in an image")
+        self.assertEqual(names(), seen[0])
+        for change in ("src/adam/new.py", "uv.lock", "deploy/cell/loop.Dockerfile", "deploy/cell/daemon.Dockerfile.dockerignore"):
+            (root / change).write_text("changed")
+            seen.append(names())
+        (root / "deploy/cell/adam-loop").chmod(0o644)
+        seen.append(names())
+        for part in (0, 1):
+            self.assertEqual(len({both[part] for both in seen}), len(seen))
+
+    def test_named_images_need_no_checkout(self) -> None:
+        cell_sh = self.folder / "alone" / "deploy" / "cell" / "cell.sh"
+        cell_sh.parent.mkdir(parents=True)
+        shutil.copy(_CELL, cell_sh)
+        shutil.copytree(_CELL_FOLDER / "seccomp", cell_sh.parent / "seccomp")
+        (self.cell / "daemon-image").write_text("mine/daemon:1\n")
+        result = subprocess.run(["bash", str(cell_sh), "check", "--cell", str(self.cell)],
+                                env=self.env | {"ADAM_LOOP_IMAGE": "mine/loop:1"}, capture_output=True, text=True)
+        self.assertEqual((result.returncode, "No such file" in result.stderr), (0, False), result.stderr)
 
     def test_the_images_can_be_named(self) -> None:
         self.cell_sh("build", ADAM_IMAGE="mine/daemon:1", ADAM_LOOP_IMAGE="mine/loop:1")
@@ -748,9 +981,35 @@ class CellAdamTest(_WithDocker):
         self.assertIn(f"{cell / 'state'}:/home/adam/.adam", run)
         self.assertEqual(run[run.index("--workdir") + 1], str(cell / "home"))
         self.assertEqual(run[-2:], ["init", "--contained"])
-        self.assertIn("adam-daemon:chromium", run)
+        self.assertIn(DAEMON, run)
         self.assertEqual(run[run.index("--platform") + 1], "linux/arm64")
         self.assertTrue((cell / "home").is_dir() and (cell / "state").is_dir())
+
+    def test_the_adam_command_runs_beside_a_daemon_in_the_image_it_was_started_on(self) -> None:
+        result = self.cell_sh("adam", "--cell", str(self.cell), "account", "list", RUNNING_DAEMON="adam-daemon:old")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (run,) = self.docker("run")
+        self.assertIn("sha256:adam-daemon:old", run)
+        (asked,) = self.docker("ps")
+        self.assertIn(f"volume={self.cell}/home", asked)
+        # Also a stopped one, as when a cell is brought back.
+        self.assertIn("--all", asked)
+        # An image whose name went to another cannot be started, and the other
+        # one is not what the daemon runs.
+        before = len(self.docker("run"))
+        result = self.cell_sh("adam", "--cell", str(self.cell), "account", "list",
+                              RUNNING_DAEMON="adam-daemon:old", MISSING_IMAGE="sha256:adam-daemon:old")
+        self.assertIn("Restart or update the cell", result.stderr)
+        # Docker not answering is not that.
+        result = self.cell_sh("adam", "--cell", str(self.cell), "account", "list", IMAGE_ERROR="connection reset",
+                              RUNNING_DAEMON="adam-daemon:old", MISSING_IMAGE="sha256:adam-daemon:old")
+        self.assertIn("did not say", result.stderr)
+        self.assertNotIn("can no longer be started", result.stderr)
+        self.assertEqual(len(self.docker("run")), before)
+        # The image the cell names comes first.
+        (self.cell / "daemon-image").write_text("mine/daemon:9\n")
+        self.cell_sh("adam", "--cell", str(self.cell), "account", "list", RUNNING_DAEMON="adam-daemon:old")
+        self.assertIn("mine/daemon:9", self.docker("run")[-1])
 
     def test_the_adam_command_runs_in_the_image_the_cell_names(self) -> None:
         self.cell.mkdir(exist_ok=True)

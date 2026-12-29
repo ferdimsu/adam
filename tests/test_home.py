@@ -11,8 +11,10 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
+import adam.home
 from adam.cli import main
 from adam.config import (
     ConfigError,
@@ -22,12 +24,29 @@ from adam.config import (
     load_daemon_config,
     load_shell_config,
 )
-from adam.home import init_home
+from adam.home import init_home, refresh_instructions
 from adam.loops import DEFAULT_LOOP, LOOPS, LoopError, claude_code
 from adam.proxies import Proxies
 from adam.vault import Vault
 
 PROXY_PASSWORD = "pr0xy-Passw0rd"
+
+# What the instructions said of closing tabs in 0.1.0, and in the versions after
+# it that did not mark Adam's part yet either.
+_TABS_BEFORE = """\
+- `browser_close` closes a tab. Close the ones you no longer need, since only
+  a limited number can be open; `browser_tabs` shows what is open.
+"""
+_TABS_AFTER = """\
+- `browser_close` closes a tab. Close the ones you no longer need, since only
+  a limited number can be open and each takes memory. `browser_tabs` shows
+  what is open, how long each tab has been idle and roughly how much memory
+  each profile's browser takes. Close only tabs whose work you know is finished:
+  one that looks idle may belong to a subagent, hold a login or a form, or
+  run a script you left in it. Do not close a profile's last tab only to save
+  memory: that quits its browser and ends logins that last only as long as it
+  runs, and a site notices an account that signs in again and again.
+"""
 
 
 class HomeTest(unittest.TestCase):
@@ -65,6 +84,103 @@ class HomeTest(unittest.TestCase):
         index.write_text("# Index\n\n- [Acme](entities/acme.md)\n")
         self.assertEqual(init_home(self.home), [])
         self.assertIn("Acme", index.read_text())
+
+    def test_adams_part_of_the_instructions_follows_adam_and_the_operators_stays(self) -> None:
+        for contained in (False, True):
+            with self.subTest(contained=contained):
+                home = self.home / str(contained)
+                init_home(home, contained=contained)
+                path = home / "AGENTS.md"
+                shipped = path.read_text()
+                self.assertIsNone(refresh_instructions(home))
+                own = "# Shop\n\nYou run a shop. Größe zählt. Leave `<!-- adam:` alone.\n\n"
+                mark = shipped.index("<!-- adam:")
+                path.write_text(own + shipped[mark:])
+                self.assertIsNone(refresh_instructions(home))
+                # As a later Adam finds it, whose own part reads otherwise.
+                template = adam.home._template
+
+                def later(name: str, *, contained: bool = False, template: Any = template) -> str:
+                    return template(name, contained=contained).replace("## Memory", "## New\n\n## Memory")
+
+                with mock.patch.object(adam.home, "_template", later):
+                    self.assertTrue(refresh_instructions(home))
+                    self.assertIsNone(refresh_instructions(home))
+                updated = path.read_text()
+                self.assertTrue(updated.startswith(own + "<!-- adam:"))
+                self.assertIn("## New", updated)
+                self.assertEqual("container" in shipped, "container" in updated)
+                self.assertEqual(sorted(p.name for p in home.iterdir()), ["AGENTS.md", "adam.toml", "wiki", "workspace"])
+
+    def test_instructions_from_before_the_line_get_it(self) -> None:
+        self.home.mkdir()
+        path = self.home / "AGENTS.md"
+        released = Path(__file__).parent / "fixtures" / "instructions-0.1.0"
+        for kind in ("contained", "home"):
+            first = (released / f"{kind}.md").read_text()
+            self.assertIn(_TABS_BEFORE, first)
+            for text in (first, first.replace(_TABS_BEFORE, _TABS_AFTER)):
+                start = text.index("## Where you work\n")
+                for own in ("# Shop\n\nYou run a shop.\n\n", "", text[:start]):
+                    with self.subTest(kind=kind, first=text == first, own=own[:10]):
+                        path.write_text(own + text[start:])
+                        self.assertTrue(refresh_instructions(self.home))
+                        self.assertTrue(path.read_text().startswith(f"{own}<!-- adam:{kind} "))
+                        self.assertIsNone(refresh_instructions(self.home))
+
+    def test_instructions_whose_adams_part_was_edited_are_left_alone(self) -> None:
+        init_home(self.home)
+        path = self.home / "AGENTS.md"
+        text = path.read_text()
+        mark = next(line for line in text.splitlines(True) if line.startswith("<!-- adam:"))
+        for edited in (
+            text.replace("### Lint", "### Tidy"),
+            text + "One more rule.\n",
+            text.replace(mark, "").replace("### Lint", "### Tidy"),
+            text.replace(mark, mark * 2),
+            text.replace(mark, " " + mark),
+            text.replace("<!-- adam:", "<!--adam:"),
+            text.replace("<!-- adam:", "<!-- Adam:"),
+            text.replace("<!-- adam:", "<!-- adam :"),
+            text.replace("<!-- adam:", "<!-- adam "),
+            text.replace(mark, mark[:-1] + " <!-- never deploy -->\n"),
+            text.replace(mark, mark[:-1] + "\r\n"),
+            text.replace("Write your own", "Never ship. Write your own"),
+            text.replace("adam:home", "adam:contained"),
+            text.replace("\n", "\r\n"),
+            "My own instructions.\n",
+            # As an editor for Windows may have saved it.
+            text.replace("You are Adam", "You\x92re Adam"),
+        ):
+            content = edited.encode().replace("\x92".encode(), b"\x92")
+            path.write_bytes(content)
+            self.assertIs(refresh_instructions(self.home), False)
+            self.assertEqual(path.read_bytes(), content)
+        elsewhere = self.home / "elsewhere.md"
+        elsewhere.write_text((Path(__file__).parent / "fixtures/instructions-0.1.0/home.md").read_text())
+        before = elsewhere.read_bytes()
+        path.unlink()
+        path.symlink_to(elsewhere)
+        self.assertIs(refresh_instructions(self.home), False)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(elsewhere.read_bytes(), before)
+        path.unlink()
+        os.mkfifo(path)
+        self.assertIs(refresh_instructions(self.home), False)
+
+    def test_the_instructions_alone_can_be_brought_up_to_date(self) -> None:
+        self.home.mkdir()
+        path = self.home / "AGENTS.md"
+        path.write_text((Path(__file__).parent / "fixtures/instructions-0.1.0/contained.md").read_text())
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            main(["init", "--instructions", str(self.home)])
+        self.assertEqual(said.getvalue(), f"updated Adam's part of {path}\n")
+        self.assertIn("<!-- adam:contained ", path.read_text())
+        self.assertEqual([p.name for p in self.home.iterdir()], ["AGENTS.md"])
+        path.unlink()
+        with self.assertRaisesRegex(SystemExit, "has no AGENTS.md"):
+            main(["init", "--instructions", str(self.home)])
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def write_config(self, text: str) -> None:
         (self.home / "adam.toml").write_text(text)

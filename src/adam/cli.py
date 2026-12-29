@@ -35,7 +35,7 @@ from .config import (
     load_shell_config,
     own_folder,
 )
-from .home import INSTRUCTIONS, WORKSPACE, init_home, uncontained
+from .home import INSTRUCTIONS, WORKSPACE, init_home, refresh_instructions, uncontained
 from .loops import DEFAULT_LOOP, LOOPS, AgentLoop, Gate, LoopError
 from .manager import gate as gate_stop
 from .manager import keep_sign_in
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="adam")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    init = commands.add_parser("init", help="create an agent home")
+    init = commands.add_parser("init", help="create an agent home, or bring Adam's part of its AGENTS.md up to date")
     init.add_argument("home", type=Path, nargs="?", default=Path("."))
     init.add_argument(
         "--contained",
@@ -64,6 +64,11 @@ def main(argv: list[str] | None = None) -> None:
         help="write a home for a cell, where the loop runs in a container of its own: it "
         "reaches the tools under the name daemon on the cell's private network, and the "
         "agent's instructions describe the container its shell runs in",
+    )
+    init.add_argument(
+        "--instructions",
+        action="store_true",
+        help="only bring Adam's part of an existing home's AGENTS.md up to date",
     )
 
     serve = commands.add_parser("serve", help="run the daemon for an agent home")
@@ -420,7 +425,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     try:
         if args.command == "init":
-            _init(args.home, contained=args.contained)
+            _init(args.home, contained=args.contained, instructions=args.instructions)
         elif args.command == "serve":
             from .daemon import serve as run_daemon
 
@@ -500,10 +505,22 @@ def _ip_address(value: str) -> str:
         ) from None
 
 
-def _init(home: Path, *, contained: bool) -> None:
-    created = init_home(home, contained=contained)
+def _init(home: Path, *, contained: bool, instructions: bool) -> None:
+    if instructions and not (home / INSTRUCTIONS).exists():
+        sys.exit(f"adam: {home} has no {INSTRUCTIONS}. adam init creates one.")
+    created = [] if instructions else init_home(home, contained=contained)
     for path in created:
         print(f"created {path}")
+    refreshed = refresh_instructions(home)
+    if refreshed:
+        print(f"updated Adam's part of {home / INSTRUCTIONS}")
+    elif refreshed is False:
+        print(
+            f"kept {home / INSTRUCTIONS} as it is: Adam's part of it is not as Adam wrote it, "
+            "so it does not follow new versions of Adam"
+        )
+    if instructions:
+        return
     if not created:
         print(f"{home} is already an agent home; nothing to create.")
     elif not contained:

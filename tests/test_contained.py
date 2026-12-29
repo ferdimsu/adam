@@ -410,7 +410,8 @@ class InitContainedTest(TempHomeTest):
         for name in ("AGENTS.md", "adam.toml"):
             with self.subTest(name):
                 packaged = resources.files("adam").joinpath("templates", name).read_text()
-                self.assertEqual((default / name).read_text(), packaged)
+                # Plus the line that begins Adam's part of the instructions.
+                self.assertEqual(_unmarked((default / name).read_text()), packaged)
 
     def test_a_cells_configuration_reaches_the_daemon_by_name(self) -> None:
         default, cell = self.write_both()
@@ -437,7 +438,7 @@ class InitContainedTest(TempHomeTest):
 
     def test_a_cells_instructions_differ_in_three_places(self) -> None:
         default, cell = self.write_both()
-        text, before = (cell / "AGENTS.md").read_text(), (default / "AGENTS.md").read_text()
+        text, before = (_unmarked((home / "AGENTS.md").read_text()) for home in (cell, default))
         where = text[text.index("## Where you work") : text.index("## Memory")]
         home_bullet = (
             "- `~`, your user's home folder, is your own as well, and stays from one\n"
@@ -489,6 +490,11 @@ class InitContainedTest(TempHomeTest):
         self.assertEqual(
             text[text.index("\n## Your manager\n") :], before[before.index("\n## Your manager\n") :]
         )
+
+
+def _unmarked(text: str) -> str:
+    """The instructions without the line that begins Adam's part."""
+    return "".join(line for line in text.splitlines(True) if not line.startswith("<!-- adam:"))
 
 
 def main_quietly(argv: list[str]) -> None:
