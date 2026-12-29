@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fixture_site import FixtureSite
 from test_chrome_page import CHROME, browsers_on
@@ -376,8 +377,21 @@ class RestartTests(ChromeBrowserCase):
             0"""
         await asyncio.gather(one.evaluate(note_keys), two.evaluate(note_keys))
 
+        # Chrome can take a second over a pointer move in one tab, in which the
+        # other would be done typing. So both begin once both have clicked, which
+        # they never have if one tab waits for the other.
+        clicked, type_text = asyncio.Barrier(2), HumanInput.type
+
+        async def type_together(human: HumanInput, text: str) -> None:
+            async with asyncio.timeout(10):
+                await clicked.wait()
+            await type_text(human, text)
+
         words = "typed in two tabs at once"
-        await asyncio.gather(one.type("#message", f"One {words}"), two.type("#message", words))
+        with mock.patch.object(HumanInput, "type", type_together):
+            await asyncio.gather(
+                one.type("#message", f"One {words}"), two.type("#message", words)
+            )
 
         self.assertEqual(await self.text(one, "#live-message"), f"One {words}")
         self.assertEqual(await self.text(two, "#live-message"), words)
