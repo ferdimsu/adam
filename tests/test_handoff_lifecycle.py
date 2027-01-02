@@ -424,8 +424,14 @@ class BrowserLifecycleTest(BrowserCase):
         )
         self.link = self.desk.link(self.handoff)
 
-    async def filming(self) -> bool:
-        """Whether the browser is still sending pictures of the page."""
+    async def filming(self, *, stopped: bool = False) -> bool:
+        """Whether the browser is still sending pictures of the page.
+
+        `stopped`: filming should just have ended. Chrome (159) may still send
+        one picture then, a few milliseconds after it has answered.
+        """
+        if stopped:
+            await asyncio.sleep(0.2)
         seen: list[str] = []
         stop = self.session.subscribe(lambda method, _: seen.append(method))
         try:
@@ -467,7 +473,7 @@ class BrowserLifecycleTest(BrowserCase):
         self.assertEqual((finished.status, finished.note), ("done", "Signed in as sam"))
         self.assertEqual((await person.notice("end"))["status"], "done")
         self.assertEqual(await person.closed(), CLOSE_ENDED)
-        self.assertFalse(await self.filming())
+        self.assertFalse(await self.filming(stopped=True))
         # File choosers stay caught. The agent's driver wants them caught too,
         # so that none ever opens as a system dialog on the machine.
         self.assertTrue(await self.intercepting_file_choosers())
@@ -490,7 +496,7 @@ class BrowserLifecycleTest(BrowserCase):
         await person.leave()
 
         await eventually(lambda: self.handoff.status == "waiting")
-        self.assertFalse(await self.filming())
+        self.assertFalse(await self.filming(stopped=True))
 
         back = await self.arrive(self.handoff)
         header, _ = await back.frame()
@@ -527,7 +533,7 @@ class BrowserLifecycleTest(BrowserCase):
 
         self.assertEqual(finished.status, "expired")
         self.assertEqual(await person.closed(), CLOSE_ENDED)
-        self.assertFalse(await self.filming())
+        self.assertFalse(await self.filming(stopped=True))
         self.assertTrue(await self.intercepting_file_choosers())
 
     async def test_cancelling_while_someone_is_watching_releases_the_page(self) -> None:
@@ -538,7 +544,7 @@ class BrowserLifecycleTest(BrowserCase):
 
         self.assertEqual(self.handoff.status, "cancelled")
         self.assertEqual(await person.closed(), CLOSE_ENDED)
-        self.assertFalse(await self.filming())
+        self.assertFalse(await self.filming(stopped=True))
 
     async def test_the_browser_tab_closing_ends_the_handoff_as_failed(self) -> None:
         person = await self.arrive(self.handoff)

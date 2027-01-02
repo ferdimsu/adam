@@ -30,10 +30,28 @@ state_inside=/home/adam/.adam
 # The system-call filter the browser's own sandbox needs (seccomp/README.md).
 seccomp_default="$here/seccomp/chrome.json"
 
+hash() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -c "1-$1"; }
+
+# Adam's version, such as 0.1.0-3f9a2c1b4d5e: the one in pyproject.toml, and a
+# hash of the files both images are made from. So a changed checkout never
+# takes the name of an image an agent still runs on, with or without git.
+adam_version() {
+  (
+    cd "$root"
+    printf '%s-' "$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)"
+    find pyproject.toml uv.lock README.md LICENSE .python-version src \
+      deploy/cell/adam-display deploy/cell/adam-loop deploy/cell/adam-session deploy/cell/tmux.conf \
+      deploy/cell/preflight.py deploy/cell/daemon.Dockerfile* deploy/cell/loop.Dockerfile* \
+      -type f ! -path '*/__pycache__/*' | LC_ALL=C sort | while IFS= read -r file; do
+        echo "$file $(hash 64 < "$file") $([ ! -x "$file" ] || echo x)"
+      done | hash 12
+  )
+}
+
 # The daemon's image: Adam on Debian's Chromium, or on the image
 # ADAM_BASE_IMAGE names, and then named after that image: its name without
-# registry and folders, and its tag (registry.example/team/browser:1.2 gives
-# adam-daemon:browser-1.2).
+# registry and folders, its tag, and a hash of all of it, as two registries may
+# have the same (registry.example/team/browser:1.2 gives browser-1.2-<hash>).
 base="${ADAM_BASE_IMAGE:-}"
 platform="${ADAM_DAEMON_PLATFORM:-}"
 base_tag=chromium
@@ -41,12 +59,14 @@ if [ -n "$base" ]; then
   base_tag="${base%%@*}"
   base_tag="${base_tag##*/}"
   base_tag="${base_tag/:/-}"
-  base_tag="${base_tag:0:120}"
+  base_tag="${base_tag:0:80}-$(printf %s "$base" | hash 8)"
 fi
-daemon_image="${ADAM_IMAGE:-adam-daemon:$base_tag}"
-# The loop's image, named after the versions of the loops its Dockerfile pins.
-loop_version() { sed -n "s/^ARG $1=//p" "$here/loop.Dockerfile"; }
-loop_image="${ADAM_LOOP_IMAGE:-adam-loop:claude-code-$(loop_version CLAUDE_CODE_VERSION)-codex-$(loop_version CODEX_VERSION)}"
+daemon_image="${ADAM_IMAGE:-}"
+loop_image="${ADAM_LOOP_IMAGE:-}"
+# Where nothing else names an image, it has the name of this checkout's.
+name_daemon() { [ -n "$daemon_image" ] || daemon_image="adam-daemon:$base_tag-$(adam_version)"; }
+name_loop() { [ -n "$loop_image" ] || loop_image="adam-loop:$(adam_version)"; }
+name_images() { name_daemon; name_loop; }
 # Marks the network as this script's, so that `down` removes no other.
 label=adam.cell
 
@@ -54,13 +74,17 @@ usage() {
   cat <<EOF
 Usage: cell.sh build
        cell.sh built
+       cell.sh images
        cell.sh adam   --cell DIR ARGUMENTS...
        cell.sh check  --cell DIR [--seccomp FILE]
        cell.sh up     --cell DIR [options] [-- LOOP ARGUMENTS...]
        cell.sh attach [--name NAME]
        cell.sh links  [--name NAME] [--follow]
        cell.sh status [--name NAME]
-       cell.sh down   [--name NAME]
+       cell.sh ready  [--name NAME]
+       cell.sh down   [--name NAME] [--keep]
+       cell.sh restore [--name NAME] [--stopped]
+       cell.sh forget [--name NAME]
 
 A cell is one folder DIR with three parts: DIR/home, the agent home;
 DIR/state, the daemon's browser profiles, vault and proxies; DIR/loop, the
@@ -85,9 +109,12 @@ in the loop's reach.
 build   Build the two images: the daemon's, with the browser, and the loop's.
         Fetches from the network. After Adam has changed, build again.
 built   Succeed if both images named by the build settings are available.
-adam    Run the adam command for the cell's home and state, in the daemon's
-        image: \`init --contained\` first, then \`account set github\`,
-        \`proxy add\` and the like.
+images  Print the names of both, the daemon's first. Unless the environment
+        names them, they end in this checkout's version of Adam.
+adam    Run the adam command for the cell's home and state:
+        \`init --contained\` first, then \`account set github\`,
+        \`proxy add\` and the like. It runs in the daemon's image the cell
+        names, else the one its daemon was started on, else this checkout's.
 check   Check the images and settings, then start the browser on a temporary
         profile and read a local page with the daemon's display and sandbox.
 up      Start the cell: the network, then the daemon, then the loop in the tmux
@@ -96,7 +123,17 @@ attach  Attach to the loop's tmux session, where the loop runs and where you
         sign it in. Leave without stopping the agent: Ctrl+B, then D.
 links   The daemon's output, where the links for a person appear.
 status  What of the cell exists and runs.
+ready   Wait until the daemon answers the loop's container and the loop runs
+        and stays up, for at most ADAM_READY_SECONDS (240). Fails, with what
+        both printed last, when a container or the loop ends instead.
 down    Stop and remove both containers and the network. DIR stays as it is.
+        With --keep, set the two containers aside instead, stopped, so that
+        \`up\` can start others in their place. Both must be there.
+restore Remove the containers that took the place of those set aside, and start
+        those just as they were, on the images they had. Also after a
+        \`down --keep\` or a \`restore\` that was cut off. With --stopped,
+        bring them back without starting them.
+forget  Remove the containers that were set aside.
 
 Options:
   --cell DIR             the cell's folder
@@ -114,6 +151,8 @@ Options:
   --dns LIST             the resolvers the loop's container asks under gVisor,
                          such as 1.1.1.1,9.9.9.9 (default: the ones this
                          machine asks)
+  --keep                 down: set the containers aside for \`restore\`
+  --stopped              restore: do not start the containers yet
   --follow               links: keep printing the daemon's output
   --dry-run              up: check everything, then print the commands instead
                          of running them
@@ -133,11 +172,10 @@ Environment:
                          linux/amd64, when the base image is not made for
                          this machine's own (it is then run for the platform
                          it was built for)
-  ADAM_IMAGE             the daemon's image (default: adam-daemon:chromium, or
-                         adam-daemon:<name and tag of ADAM_BASE_IMAGE>); a
-                         cell's DIR/daemon-image comes before it
-  ADAM_LOOP_IMAGE        the loop's image (default: adam-loop:<versions of its
-                         loops>)
+  ADAM_IMAGE             the daemon's image (default: adam-daemon:chromium-
+                         <version>, with ADAM_BASE_IMAGE's name for chromium);
+                         a cell's DIR/daemon-image comes before it
+  ADAM_LOOP_IMAGE        the loop's image (default: adam-loop:<version>)
 EOF
 }
 
@@ -211,7 +249,14 @@ EOF
   echo "$a.$b.$c.$((d + 2))"
 }
 
-exists() { docker container inspect "$1" >/dev/null 2>&1; }
+# Whether there is a container $1. Anything but a clear no ends the script:
+# what follows may remove or start containers.
+exists() {
+  local said
+  said="$(docker container inspect "$1" 2>&1 >/dev/null)" && return
+  case "$said" in *"No such container"*) return 1 ;; esac
+  die "Docker did not say whether there is a container $1: $said"
+}
 running() { [ "$(docker container inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 # By its whole name: Docker also takes the start of a network's ID for a name,
 # and a name such as cafe or 8a16 would find a network that is not meant.
@@ -243,6 +288,8 @@ cpuset=""
 runtime=""
 dns=""
 follow=0
+keep=0
+stopped=0
 dry_run=0
 settings=""
 
@@ -261,6 +308,8 @@ parse() {
         esac
         case "$1" in
           --follow) follow=1; shift; continue ;;
+          --keep) keep=1; shift; continue ;;
+          --stopped) stopped=1; shift; continue ;;
           --dry-run) dry_run=1; shift; continue ;;
         esac
         [ $# -ge 2 ] || die "$1 needs a value (see '$0 --help')"
@@ -315,8 +364,12 @@ cmd_build() {
   # Both every time: an image that is here already may hold an older Adam, and
   # what has not changed is taken from Docker's cache.
   local on_base=() for_platform=()
+  name_images
   [ -z "$base" ] || on_base=(--build-arg "BASE_IMAGE=$base")
   [ -z "$platform" ] || for_platform=(--platform "$platform")
+  # Without the record of when it was built, which gives an image a new ID each
+  # time although nothing in it changed (Docker 28.0 with containerd's store).
+  export BUILDX_NO_DEFAULT_ATTESTATIONS=1
   docker build ${for_platform[@]+"${for_platform[@]}"} ${on_base[@]+"${on_base[@]}"} \
     --tag "$daemon_image" --file "$here/daemon.Dockerfile" "$root"
   echo "Built $daemon_image."
@@ -326,11 +379,19 @@ cmd_build() {
 
 cmd_built() {
   [ $# -eq 0 ] || die "built takes no arguments"
+  name_images
   docker image inspect "$daemon_image" "$loop_image" >/dev/null 2>&1
+}
+
+cmd_images() {
+  [ $# -eq 0 ] || die "images takes no arguments"
+  name_images
+  printf '%s\n' "$daemon_image" "$loop_image"
 }
 
 select_daemon() {
   cell_image "$cell"
+  name_daemon
   docker image inspect "$daemon_image" >/dev/null 2>&1 || die "no image $daemon_image here: run '$0 build' first."
   run_platform
 }
@@ -339,9 +400,25 @@ cmd_adam() {
   { [ "${1:-}" = --cell ] && [ $# -ge 2 ]; } || die "say which cell first: $0 adam --cell DIR ARGUMENTS..."
   cell="$2"; shift 2
   mkdir -p "$cell"
+  cell="$(real_path "$cell")"
+  # Beside a daemon the same Adam: another version might write the vault in a
+  # way the daemon that runs cannot read.
+  local mounted daemon id said
+  if [ ! -e "$cell/daemon-image" ]; then
+    mounted="$(docker ps --all --filter "volume=$cell/home" --format '{{.Names}}')"
+    daemon="$(echo "$mounted" | grep -e '-daemon$' | head -n 1 || true)"
+    if [ -n "$daemon" ]; then
+      # By ID: the image's name may have gone to another since.
+      id="$(docker container inspect --format '{{.Image}}' "$daemon")"
+      said="$(docker image inspect "$id" 2>&1 >/dev/null)" || case "$said" in
+        *[Nn]"o such image"*) die "the image $daemon runs on was built anew under the same name and can no longer be started. Restart or update the cell, then try again." ;;
+        *) die "Docker did not say whether the image $daemon runs on is here: $said" ;;
+      esac
+      daemon_image="$id"
+    fi
+  fi
   select_daemon
   make_folders "$cell/home" "$cell/state"
-  cell="$(real_path "$cell")"
   local terminal=(--interactive)
   if [ -t 0 ] && [ -t 1 ]; then terminal=(--interactive --tty); fi
   # Without the image's entrypoint: the adam command needs no display. A
@@ -386,6 +463,7 @@ prepare_daemon() {
   [ -f "$cell/home/adam.toml" ] || die "no agent home in $cell. Create it first: $0 adam --cell $cell init --contained"
   cell="$(real_path "$cell")"
   select_daemon
+  name_loop
   docker image inspect "$loop_image" >/dev/null 2>&1 || die "no image $loop_image here: run '$0 build' first."
   [ -n "$seccomp" ] || seccomp="$seccomp_default"
   [ -f "$seccomp" ] || die "no system-call filter at $seccomp (--seccomp)"
@@ -642,10 +720,11 @@ EOF
     docker network create --driver bridge --label "$label=$name" "$name" >/dev/null
     echo "Created the network $name."
   fi
-  "${daemon_run[@]}" >/dev/null \
-    || die "the daemon's container did not start; see above. What was made of the cell so far stays: $0 down --name $name removes it."
+  local undo="$0 down --name $name removes what was made of the cell so far"
+  ! exists "$name-daemon-previous" || undo="The containers set aside are still there; docs/cells.md says how to go back to them, settings first"
+  "${daemon_run[@]}" >/dev/null || die "the daemon's container did not start; see above. $undo."
   echo "Started $name-daemon."
-  "${run[@]}" >/dev/null || die "the loop's container did not start; the daemon's runs. $0 down --name $name stops it."
+  "${run[@]}" >/dev/null || die "the loop's container did not start; the daemon's runs. $undo."
   echo "Started $name-loop."
   echo
   echo "Attach to the loop:   $0 attach --name $name   (leave with Ctrl+B, then D)"
@@ -688,23 +767,107 @@ cmd_status() {
   fi
 }
 
-cmd_down() {
+# What the loop's container says of the loop, in a word: `starting` while the
+# daemon does not answer or adam-loop still waits for it, `ended` when a shell
+# is all that is left in the loop's window, else `runs`. Python runs isolated:
+# the working directory is the agent's, and may hold an adam.py.
+loop_state='
+read -r host port < <(/opt/adam/venv/bin/python -I -c "
+import sys
+from pathlib import Path
+from adam.config import load_daemon_config
+daemon = load_daemon_config(Path(sys.argv[1]))
+print(daemon.host, daemon.port)" "$ADAM_HOME")
+(exec 3<>"/dev/tcp/$host/$port") 2>/dev/null || { echo starting; exit; }
+pane="$(tmux list-panes -t agent -F "#{pane_pid}" 2>/dev/null)" || { echo starting; exit; }
+case "$(ps -o comm= --ppid "$pane" | head -n 1)" in
+  "") echo ended ;;
+  sleep) echo starting ;;
+  *) echo runs ;;
+esac'
+
+cmd_ready() {
   parse "--name" ${@+"$@"}
   no_arguments
+  local which state="" before="" steady=0 why="" seconds="${ADAM_READY_SECONDS:-240}"
+  [[ "$seconds" =~ ^[0-9]+$ ]] || die "ADAM_READY_SECONDS is a number of seconds, not $seconds"
+  local deadline=$((SECONDS + seconds))
+  while [ -z "$why" ]; do
+    for which in "$name-daemon" "$name-loop"; do
+      # A container that ends is started again by Docker, over and over.
+      [ "$(docker container inspect --format '{{.State.Running}} {{.RestartCount}}' "$which" 2>/dev/null)" = "true 0" ] \
+        || { why="the container $which does not stay up"; break; }
+    done
+    [ -z "$why" ] || break
+    before="$state"
+    state="$(docker exec "$name-loop" timeout 15 bash -c "$loop_state" 2>/dev/null)" || state=starting
+    if [ "$state" = "$before" ]; then steady=$((steady + 1)); else steady=0; fi
+    # A few looks in a row: a loop that cannot start ends within seconds, and
+    # between adam-loop's steps its window has no program for a moment.
+    if [ "$steady" -ge 5 ]; then
+      case "$state" in
+        runs) echo "The cell $name is ready."; return ;;
+        ended) why="the loop ended" ;;
+      esac
+    fi
+    [ -n "$why" ] || [ "$SECONDS" -lt "$deadline" ] || why="the loop did not start within $seconds seconds"
+    [ -n "$why" ] || sleep 1
+  done
+  {
+    echo "The daemon's last lines:"
+    docker logs --tail 15 "$name-daemon" 2>&1 || true
+    echo "The loop's last lines:"
+    docker exec "$name-loop" tmux capture-pane -p -t agent 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 15 || true
+  } >&2
+  die "the cell $name is not ready: $why."
+}
+
+# Stops and removes the container $1 where it is this cell's.
+remove() {
+  exists "$1" || return 0
+  # Only a container on the cell's own network is the cell's: another
+  # container may happen to carry the name.
+  if ! in_cell "$1" "$name"; then
+    warn "left the container $1 alone: it is not on the network $name, or that network is not one cell.sh made."
+    return
+  fi
+  docker stop "$1" >/dev/null
+  docker rm "$1" >/dev/null
+  echo "Removed $1."
+}
+
+# Refuses, before anything is touched, when one of the names a swap uses is
+# another container's.
+only_ours() {
   local which
+  for which in "$name-loop" "$name-daemon" "$name-loop-previous" "$name-daemon-previous"; do
+    ! exists "$which" || in_cell "$which" "$name" \
+      || die "the container $which is not on the network $name, or that network is not one cell.sh made."
+  done
+}
+
+cmd_down() {
+  parse "--name --keep" ${@+"$@"}
+  no_arguments
+  local which
+  if [ "$keep" = 1 ]; then
+    only_ours
+    if exists "$name-loop-previous" || exists "$name-daemon-previous"; then
+      die "containers of $name are set aside already. docs/cells.md says how to go back to them, settings first. Drop them with $0 forget --name $name."
+    fi
+    exists "$name-loop" && exists "$name-daemon" \
+      || die "$name lacks a container, so there is no whole cell to set aside. $0 down --name $name removes what there is."
+    for which in "$name-loop" "$name-daemon"; do
+      docker stop "$which" >/dev/null
+      docker rename "$which" "$which-previous"
+      echo "Set $which aside."
+    done
+    return
+  fi
   # The loop first, so that it does not call a daemon that is gone. The daemon
   # is given the time `up` set for it to write its browser profiles out.
-  for which in "$name-loop" "$name-daemon"; do
-    exists "$which" || continue
-    # Only a container on the cell's own network is the cell's: another
-    # container may happen to carry the name.
-    if ! in_cell "$which" "$name"; then
-      warn "left the container $which alone: it is not on the network $name, or that network is not one cell.sh made."
-      continue
-    fi
-    docker stop "$which" >/dev/null
-    docker rm "$which" >/dev/null
-    echo "Removed $which."
+  for which in "$name-loop" "$name-daemon" "$name-loop-previous" "$name-daemon-previous"; do
+    remove "$which"
   done
   if has_network "$name"; then
     if ours "$name"; then
@@ -716,16 +879,57 @@ cmd_down() {
   fi
 }
 
+cmd_restore() {
+  parse "--name --stopped" ${@+"$@"}
+  no_arguments
+  local which
+  only_ours
+  # `forget` drops the daemon first: then the new ones were chosen already.
+  if exists "$name-loop-previous" && ! exists "$name-daemon-previous" && exists "$name-loop"; then
+    die "the daemon that was set aside is gone. Drop the rest with $0 forget --name $name."
+  fi
+  for which in "$name-loop" "$name-daemon"; do
+    if exists "$which-previous"; then
+      remove "$which"
+      docker rename "$which-previous" "$which"
+    elif exists "$which"; then
+      # Not set aside yet, or back already. Docker may still be at stopping it
+      # for a `down --keep` that was cut off, and would do so after a start.
+      docker stop "$which" >/dev/null
+    fi
+  done
+  exists "$name-daemon" && exists "$name-loop" || die "$name lacks a container to go back to."
+  if [ "$stopped" = 1 ]; then echo "$name-daemon and $name-loop are back."; return; fi
+  docker start "$name-daemon" >/dev/null
+  docker start "$name-loop" >/dev/null
+  echo "Started $name-daemon and $name-loop as they were."
+}
+
+cmd_forget() {
+  parse "--name" ${@+"$@"}
+  no_arguments
+  only_ours
+  local which
+  for which in "$name-daemon-previous" "$name-loop-previous"; do
+    remove "$which"
+    ! exists "$which" || die "the container $which is still there."
+  done
+}
+
 case "${1:-}" in
   build) shift; cmd_build ${@+"$@"} ;;
   built) shift; cmd_built ${@+"$@"} ;;
+  images) shift; cmd_images ${@+"$@"} ;;
   adam) shift; cmd_adam ${@+"$@"} ;;
   check) shift; cmd_check ${@+"$@"} ;;
   up) shift; cmd_up ${@+"$@"} ;;
   attach) shift; cmd_attach ${@+"$@"} ;;
   links) shift; cmd_links ${@+"$@"} ;;
   status) shift; cmd_status ${@+"$@"} ;;
+  ready) shift; cmd_ready ${@+"$@"} ;;
   down) shift; cmd_down ${@+"$@"} ;;
+  restore) shift; cmd_restore ${@+"$@"} ;;
+  forget) shift; cmd_forget ${@+"$@"} ;;
   -h|--help|help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

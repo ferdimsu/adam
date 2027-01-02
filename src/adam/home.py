@@ -11,7 +11,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
+import tempfile
 from datetime import date
 from importlib import resources
 from pathlib import Path
@@ -42,9 +45,25 @@ CONTAINED_CHANGES: dict[str, tuple[tuple[str, str, str], ...]] = {
     ),
 }
 
+# AGENTS.md has two parts. The operator's comes first: what the agent is for,
+# and rules of their own. Adam's begins at this heading, below a line that
+# names the kind of home and a hash of that line and the part as Adam wrote
+# them, so that a later Adam replaces its own part and never an edit of it.
+_ADAMS_PART = re.compile(r"^## Where you work\n", re.MULTILINE)
+_MARK = re.compile(r"^<!-- adam:(contained|home) ([0-9a-f]{12}) ([^\r\n]*) -->\n", re.MULTILINE)
+# Adam's part as it was written before there was such a line: by 0.1.0, and
+# by the versions after it that told more about closing tabs.
+_UNMARKED = {
+    "ccd56f9cbd56": "contained",
+    "1ba0d5f86cd8": "home",
+    "b88fdd30ca1c": "contained",
+    "1db5850e9549": "home",
+}
+
 
 def init_home(home: Path, today: date | None = None, *, contained: bool = False) -> list[Path]:
-    """Create whatever is missing in `home`. Existing files are never overwritten.
+    """Create whatever is missing in `home`. Existing files are never overwritten;
+    `refresh_instructions` brings Adam's part of AGENTS.md up to date.
 
     `contained` writes a home for a cell: the loop reaches the daemon on the
     cell's private network, and the agent is told about the container its
@@ -62,12 +81,56 @@ def init_home(home: Path, today: date | None = None, *, contained: bool = False)
 
     stamp = (today or date.today()).isoformat()
     write(CONFIG_FILE, _template(CONFIG_FILE, contained=contained))
-    write(INSTRUCTIONS, _template(INSTRUCTIONS, contained=contained))
+    write(INSTRUCTIONS, "".join(_instructions(contained=contained)))
     write(f"{WIKI}/index.md", _template("index.md"))
     write(f"{WIKI}/log.md", _template("log.md").replace("{date}", stamp))
     write(f"{WIKI}/raw/.gitkeep", "")
     write(f"{WORKSPACE}/.gitkeep", "")
     return created
+
+
+def refresh_instructions(home: Path) -> bool | None:
+    """Bring Adam's part of the home's AGENTS.md up to this version's.
+
+    True where it was replaced, None where it is up to date already, and False
+    where the file stays as it is, because Adam's part of it is not as Adam
+    wrote it. The operator's part is kept to the letter.
+    """
+    path = home / INSTRUCTIONS
+    # Only a plain file: no link is followed, and no pipe waited for.
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        text = path.read_bytes().decode()
+    except UnicodeDecodeError:
+        return False
+    marks = list(_MARK.finditer(text))
+    lines = len(re.findall(r"^[ \t]*<!--[ \t]*adam\b", text, re.MULTILINE | re.IGNORECASE))
+    if len(marks) == lines == 1:
+        own, part = text[: marks[0].start()], text[marks[0].end() :]
+        kind, written, note = marks[0].groups()
+        if _hash(f"{kind} {note}\n{part}") != written:
+            return False
+    elif lines == 0 and len(starts := list(_ADAMS_PART.finditer(text))) == 1:
+        own, part = text[: starts[0].start()], text[starts[0].start() :]
+        if (known := _UNMARKED.get(_hash(part))) is None:
+            return False
+        kind = known
+    else:
+        return False
+    new = own + _instructions(contained=kind == "contained")[1]
+    if new == text:
+        return None
+    with tempfile.NamedTemporaryFile(dir=home, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(new.encode())
+            os.fchmod(file.fileno(), path.stat().st_mode & 0o777)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return True
 
 
 def uncontained(config: Config) -> list[str]:
@@ -111,6 +174,23 @@ def uncontained(config: Config) -> list[str]:
             f"in {home / CONFIG_FILE}, or run without --contained."
         )
     return problems
+
+
+def _instructions(*, contained: bool) -> tuple[str, str]:
+    """AGENTS.md as it ships: the operator's part, and Adam's below its line."""
+    text = _template(INSTRUCTIONS, contained=contained)
+    (start,) = (match.start() for match in _ADAMS_PART.finditer(text))
+    part = text[start:]
+    kind = "contained" if contained else "home"
+    note = (
+        "Write your own instructions above this line. An update of Adam replaces "
+        "what is below it, unless you edited that."
+    )
+    return text[:start], f"<!-- adam:{kind} {_hash(f'{kind} {note}\n{part}')} {note} -->\n{part}"
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _template(name: str, *, contained: bool = False) -> str:
