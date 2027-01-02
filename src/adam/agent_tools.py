@@ -14,7 +14,7 @@ import contextlib
 import logging
 import re
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeIs, cast
@@ -170,7 +170,8 @@ _REQUEST_DESCRIPTION = (
     'finished by then, returns status "waiting" with an id: call human_wait with that id '
     "to keep waiting. Otherwise returns status done, failed, expired or cancelled, the "
     "person's note, and with a browser the page's url and title. While a person has a "
-    "tab, browser tools on that tab fail with HUMAN_IN_CONTROL; other tabs go on."
+    "tab, browser tools on that tab, and on windows it opened or was opened from, fail with "
+    "HUMAN_IN_CONTROL; other tabs go on."
 )
 _WAIT_DESCRIPTION = (
     "Keep waiting for a person to finish a request that human_request or human_wait "
@@ -191,6 +192,9 @@ class _Request:
     # The page handed over and its tab, or None for a request that needs no browser.
     page: Page | None
     key: _Key | None
+    # The pages whose dialogs and new windows are left to the person: that one,
+    # and those of the windows it had opened.
+    pages: tuple[Page, ...] = ()
 
 
 @dataclass
@@ -689,8 +693,8 @@ class AgentTools:
         now = time.monotonic()
         handed = {
             self._requests[state.holder].page
-            for key, state in self._tabs.items()
-            if state.holder is not None and self._person_has(key)
+            for state in self._tabs.values()
+            if state.holder is not None and self._person_holds(state.holder)
         }
         listed: list[dict[str, Any]] = []
         for name in self.profiles.names:
@@ -732,17 +736,51 @@ class AgentTools:
         return now - state.used_at
 
     def _person_has(self, key: _Key) -> bool:
-        """Whether a person has the tab now.
+        """Whether a person has the tab now, or one it shares the focus with.
 
         It only looks: a request that ended while nobody waited is left as it
         is until the tab is used again, since taking the tab back changes how
         its page's dialogs and windows are handled.
         """
-        state = self._tabs.get(key)
-        if state is None or state.holder is None:
-            return False
-        handoff = self.desk.get(self._requests[state.holder].handoff_id)
+        return any(self._person_holds(reference) for _, reference in self._holders(key))
+
+    def _person_holds(self, reference: str) -> bool:
+        """Whether a request still has its tab."""
+        handoff = self.desk.get(self._requests[reference].handoff_id)
         return handoff is not None and self.desk.holds(handoff.id)
+
+    def _family(self, key: _Key) -> list[_Key]:
+        """The tab, and the open ones it is worked in one at a time with, in a fixed order."""
+        profile, tab = key
+        browser = self.profiles.running.get(profile)
+        page = browser.tabs.get(tab) if browser is not None else None
+        if browser is None or page is None:
+            return [key]
+        return sorted((profile, name) for name in browser.family(page))
+
+    def _holders(self, key: _Key) -> list[tuple[_Key, str]]:
+        """The requests that have the tab or one of its family, each with the tab it was made for.
+
+        Also where the page handed over has closed since, and only windows it
+        opened are left.
+        """
+        browser = self.profiles.running.get(key[0])
+        page = browser.tabs.get(key[1]) if browser is not None else None
+
+        def shared(held: Page | None) -> bool:
+            return (
+                browser is not None
+                and page is not None
+                and held is not None
+                and browser.openers(held)[-1] is browser.openers(page)[-1]
+            )
+
+        return [
+            (member, state.holder)
+            for member, state in self._tabs.items()
+            if state.holder is not None
+            and (member == key or shared(self._requests[state.holder].page))
+        ]
 
     def _person_finished(self, handoff: Handoff) -> None:
         """A request ended: its tab, and the windows its page opened, were in use until now."""
@@ -809,14 +847,34 @@ class AgentTools:
             if state.closed and not state.callers and self._tabs.get(key) is state:
                 del self._tabs[key]
 
+    @contextlib.asynccontextmanager
+    async def _holding_family(self, key: _Key) -> AsyncGenerator[_TabState]:
+        """The state of a tab, with it and its whole family locked, so that nothing runs in any.
+
+        A window can join the family while the locks are waited for, so it is
+        looked at again once they are held. The order keeps two callers from
+        each holding what the other waits for.
+        """
+        while True:
+            family = self._family(key)
+            async with contextlib.AsyncExitStack() as held:
+                for member in family:
+                    await held.enter_async_context(self._holding(member))
+                if set(self._family(key)) <= set(family):
+                    yield self._state(key)
+                    return
+
     def _browser(self, profile: str) -> ChromeBrowser:
         try:
             return self.profiles.browser(profile)
         except ProfileError as problem:
             raise ToolError(problem.code, str(problem)) from None
 
-    async def _page(self, key: _Key) -> Page:
-        """The page of a tab, with downloads set up whenever its browser is new."""
+    async def _page(self, key: _Key, *, forward: bool = True) -> Page:
+        """The page of a tab, with downloads set up whenever its browser is new.
+
+        It is brought in front of what may cover it, unless `forward` is off.
+        """
         profile, tab = key
         browser = self._browser(profile)
         try:
@@ -825,12 +883,13 @@ class AgentTools:
                 await self._direct_downloads(page)
                 self._prepared[profile] = browser.generation
             state = self._state(key)
-            if state.behind_other_tabs:
+            if forward and state.behind_other_tabs:
                 # A tab the person opened and left may be in front of this one.
                 await page.session.send("Page.bringToFront")
                 state.behind_other_tabs = False
-            # A window it opened may be in front of it, or it in front of that window.
-            await browser.bring_forward(tab)
+            if forward:
+                # A window it opened may be in front of it, or it in front of that window.
+                await browser.bring_forward(tab)
             self._worked_in(profile, tab)
         except ProfileError as problem:
             raise ToolError(problem.code, str(problem)) from None
@@ -928,17 +987,38 @@ class AgentTools:
             handoff = await self._open(None, None, kind, instructions)
             return await self._outcome(self._remember(handoff, None, None))
         key = self._key(profile, tab)
-        async with self._holding(key) as state:
-            self._refuse_if_held(key)
-            page = await self._page(key)
-            _hand(page, to_person=True)
-            try:
-                handoff = await self._open(page, key, kind, instructions)
-            except BaseException:
-                _hand(page, to_person=False)
-                raise
-            reference = state.holder = self._remember(handoff, page, key)
-        return await self._outcome(reference)
+        while True:
+            async with self._holding_family(key) as state:
+                held = set(self._family(key))
+                self._refuse_if_held(key)
+                page = await self._page(key, forward=False)
+                try:
+                    # Such as the sign-in window that opened just after the last click.
+                    # One that cannot be taken up stays: the desk follows it all the same.
+                    await page.take_up_late_tabs(leave=True)
+                except (CDPError, TimeoutError):
+                    pass  # The desk finds out what is wrong with the page.
+                if not set(self._family(key)) <= held:
+                    # Another call can already be working in the window that came in.
+                    continue
+                # The desk follows the person into the windows this page opened, and
+                # only into those: the dialogs of any other stay the driver's.
+                browser = self._browser(key[0])
+                pages = tuple(tab for tab in browser.tabs.values() if page in browser.openers(tab))
+                # The desk brings forward the window it shows, where there is one.
+                if len(pages) == 1 and await self._page(key) is not page:
+                    continue
+                _hand(pages, to_person=True)
+                try:
+                    handoff = await self._open(page, key, kind, instructions)
+                except BaseException:
+                    _hand(pages, to_person=False)
+                    raise
+                reference = state.holder = self._remember(handoff, page, key, pages)
+                break
+        opened = page.take_new_tabs()
+        outcome = await self._outcome(reference)
+        return ToolResult({**outcome.data, **opened}, outcome.images, outcome.text)
 
     async def _wait(self, id: Any) -> ToolResult:
         request = self._requests.get(id) if isinstance(id, str) else None
@@ -961,8 +1041,14 @@ class AgentTools:
         except HandoffError as problem:
             raise ToolError("HANDOFF_FAILED", str(problem)) from None
 
-    def _remember(self, handoff: Handoff, page: Page | None, key: _Key | None) -> str:
-        self._requests[handoff.reference] = _Request(handoff.id, page, key)
+    def _remember(
+        self,
+        handoff: Handoff,
+        page: Page | None,
+        key: _Key | None,
+        pages: tuple[Page, ...] = (),
+    ) -> str:
+        self._requests[handoff.reference] = _Request(handoff.id, page, key, pages)
         return handoff.reference
 
     async def _outcome(self, reference: str) -> ToolResult:
@@ -1012,8 +1098,10 @@ class AgentTools:
                 message += _BROWSER_BACK
             async with self._holding(request.key) as state:
                 try:
-                    await request.page.session.send("Page.bringToFront")
-                    state.behind_other_tabs = False
+                    # Unless a newer request has the page, or a window opened from it.
+                    if not self._person_has(request.key):
+                        await request.page.session.send("Page.bringToFront")
+                        state.behind_other_tabs = False
                     data |= await request.page.location()
                 except (PageError, CDPError, TimeoutError):
                     data |= {"url": "", "title": ""}
@@ -1022,20 +1110,24 @@ class AgentTools:
         return ToolResult(data)
 
     def _refuse_if_held(self, key: _Key) -> None:
-        state = self._tabs.get(key)
-        reference = state.holder if state is not None else None
-        if reference is None:
-            return
-        handoff = self.desk.get(self._requests[reference].handoff_id)
-        if handoff is None or not self.desk.holds(handoff.id):
-            # It ended while nobody was waiting for it.
-            self._release(reference)
-            return
-        raise ToolError(
-            "HUMAN_IN_CONTROL",
-            f"A person has this tab for request {reference}. Do not use it until they "
-            f"finish: call human_wait with id {reference!r}. Other tabs are free.",
-        )
+        for held, reference in self._holders(key):
+            if not self._person_holds(reference):
+                # It ended while nobody was waiting for it.
+                self._release(reference)
+                continue
+            if held == key:
+                whose = f"this tab for request {reference}. Do not use it"
+            else:
+                # Working in one of them takes the focus from the others.
+                whose = (
+                    f'the tab "{held[1]}" for request {reference}, and that one and this one '
+                    "are windows opened from one another. Do not use either"
+                )
+            raise ToolError(
+                "HUMAN_IN_CONTROL",
+                f"A person has {whose} until they finish: call human_wait with id "
+                f"{reference!r}. Other tabs are free.",
+            )
 
     def _release(self, reference: str) -> None:
         request = self._requests[reference]
@@ -1043,14 +1135,14 @@ class AgentTools:
         if state is None or state.holder != reference:
             return
         state.holder = None
-        if request.page is not None:
-            _hand(request.page, to_person=False)
-            state.behind_other_tabs = True
+        _hand(request.pages, to_person=False)
+        state.behind_other_tabs = True
 
 
-def _hand(page: Page, *, to_person: bool) -> None:
-    """While a person has the page, they answer its dialogs and the tabs they open stay."""
-    page.accept_dialogs = page.close_new_tabs = not to_person
+def _hand(pages: Iterable[Page], *, to_person: bool) -> None:
+    """While a person has the pages, they answer their dialogs and the tabs they open stay."""
+    for page in pages:
+        page.accept_dialogs = page.close_new_tabs = not to_person
 
 
 def _inside(path: Path, root: Path) -> bool:

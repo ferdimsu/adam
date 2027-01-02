@@ -25,7 +25,7 @@ from ..config import DaemonConfig, ShellConfig
 from ..home import WIKI, WORKSPACE
 from .base import Answer, Gate, LoopError, StopEvent, WakeError
 from .transcript import clip as _clip
-from .transcript import keep_last, tail_entries
+from .transcript import last_lines
 
 # What signs Claude Code in without a login it stored itself: a token from
 # `claude setup-token`, or an API key.
@@ -414,19 +414,19 @@ def answer_stop(go_on: str | None) -> str:
 
 def recent_work(transcript: Path) -> str:
     """The end of a session's transcript, one short line per message, tool call and result."""
-    said: list[str] = []
-    for entry in tail_entries(transcript):
-        if entry.get("type") not in ("user", "assistant") or entry.get("isSidechain"):
-            continue
-        message = entry.get("message")
-        if not isinstance(message, dict):
-            continue
-        at = str(entry.get("timestamp", ""))[11:16]
-        who = "Adam" if entry["type"] == "assistant" else "To Adam"
-        for part in _parts(cast(dict[str, Any], message).get("content")):
-            if text := _line(who, part):
-                said.append(f"[{at}] {text}")
-    return keep_last(said)
+    return last_lines(transcript, _said_in)
+
+
+def _said_in(entry: dict[str, Any]) -> list[str]:
+    if entry.get("type") not in ("user", "assistant") or entry.get("isSidechain"):
+        return []
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return []
+    at = str(entry.get("timestamp", ""))[11:16]
+    who = "Adam" if entry["type"] == "assistant" else "To Adam"
+    parts = _parts(cast(dict[str, Any], message).get("content"))
+    return [f"[{at}] {text}" for part in parts if (text := _line(who, part))]
 
 
 def _parts(content: Any) -> list[dict[str, Any]]:

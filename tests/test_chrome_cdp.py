@@ -170,6 +170,27 @@ class SendTests(ConnectionCase):
         self.assertEqual(await call, {"product": "Chrome/158"})
 
 
+class HalfCharacterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_half_a_character_does_not_end_the_connection(self) -> None:
+        class Strict(FakeBrowser):
+            """Refuses what a WebSocket cannot carry as text, as the real transport does."""
+
+            async def send(self, message: str) -> None:
+                message.encode()
+                await super().send(message)
+
+        browser = Strict()
+        connection = Connection(browser)
+        self.addAsyncCleanup(connection.close)
+        for text in ("cut \ud83d", "\ude42 off", "\u65e5\u672c \U0001f642"):
+            call = asyncio.ensure_future(connection.send("Input.insertText", {"text": text}))
+            await settle()
+            self.assertEqual(browser.sent[-1]["params"], {"text": text})
+            browser.reply(browser.sent[-1]["id"])
+            await call
+        self.assertFalse(connection.closed)
+
+
 class ConnectionLossTests(ConnectionCase):
     async def test_every_pending_call_and_waiter_fails_when_chrome_hangs_up(self) -> None:
         browser_call = await self.call("Browser.getVersion")
@@ -513,6 +534,29 @@ class SessionTests(ConnectionCase):
         waiting = other.expect("Page.loadEventFired", timeout=1)
         self.browser.event("Page.loadEventFired", {"timestamp": 1}, session_id="S2")
         self.assertEqual(await waiting, {"timestamp": 1})
+
+    async def test_a_crashed_page_ends_its_session_and_everyone_hears_of_it(self) -> None:
+        crashed = Session(self.connection, "S1", "T1")
+        other = Session(self.connection, "S2", "T2")
+        heard: list[str] = []
+        crashed.subscribe(lambda method, _: heard.append(method))
+        call = asyncio.ensure_future(crashed.send("Runtime.evaluate", {"expression": "1"}))
+        waiter = crashed.expect("Page.loadEventFired")
+        await settle()
+
+        self.browser.event("Inspector.targetCrashed", {}, "S1")
+
+        for pending in (call, waiter):
+            with self.assertRaises(TargetClosed):
+                await pending
+        self.assertEqual(heard, ["Inspector.targetCrashed"])
+        self.assertTrue(crashed.closed and crashed.crashed)
+        self.assertFalse(other.closed or other.crashed)
+        # A tab that closed is not one that crashed.
+        self.browser.event("Target.detachedFromTarget", {"sessionId": "S2", "targetId": "T2"})
+        await settle()
+        self.assertTrue(other.closed)
+        self.assertFalse(other.crashed)
 
     async def test_every_session_is_closed_with_the_connection(self) -> None:
         session = Session(self.connection, "S1", "T1")

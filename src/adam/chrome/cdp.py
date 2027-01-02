@@ -133,6 +133,7 @@ class Connection:
         # Why each session that ended did so. Chrome answers a command to one of
         # them like any command it refuses, which would hide that the page is gone.
         self._ended: dict[str, str] = {}
+        self._crashed: set[str] = set()
         self._closed_because: str | None = None
         self._reader = asyncio.get_running_loop().create_task(self._read())
 
@@ -143,6 +144,10 @@ class Connection:
     def ended(self, session_id: str) -> bool:
         """Whether a session of this connection is over, while the connection lives on."""
         return session_id in self._ended
+
+    def crashed(self, session_id: str) -> bool:
+        """Whether a session is over because its page crashed."""
+        return session_id in self._crashed
 
     async def send(
         self,
@@ -161,11 +166,14 @@ class Connection:
         message: dict[str, Any] = {"id": call_id, "method": method, "params": params or {}}
         if session_id is not None:
             message["sessionId"] = session_id
+        # Written with escapes: half of a character pair, as a page or a model may
+        # hand on, cannot be sent as it is, and a failed send ends the connection.
+        text = json.dumps(message)
         future = _future()
         self._calls[call_id] = _Call(future, session_id)
         try:
             async with asyncio.timeout(timeout):
-                await self._write(json.dumps(message, ensure_ascii=False))
+                await self._write(text)
                 return await future
         except TimeoutError:
             raise TimeoutError(
@@ -273,6 +281,10 @@ class Connection:
         session_id = message.get("sessionId")
         if method == "Target.detachedFromTarget" and "sessionId" in params:
             self._end_session(params["sessionId"])
+        elif method == "Inspector.targetCrashed" and session_id is not None:
+            # The tab stays, showing that its page crashed, and so does the session.
+            self._crashed.add(session_id)
+            self._end_session(session_id)
         for waiter in tuple(self._waiters):
             waiter.offer(method, params, session_id)
         for handler in tuple(self._subscribers):
@@ -315,6 +327,11 @@ class Session:
     def closed(self) -> bool:
         """Whether nothing more can be asked of the page: it or the browser is gone."""
         return self.connection.closed or self.connection.ended(self.session_id)
+
+    @property
+    def crashed(self) -> bool:
+        """Whether the page crashed. Its tab is still there, but is not used again."""
+        return self.connection.crashed(self.session_id)
 
     async def send(
         self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0

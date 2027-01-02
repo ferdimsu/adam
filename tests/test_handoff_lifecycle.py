@@ -22,6 +22,7 @@ from test_handoff_support import (
 )
 from websockets.exceptions import InvalidStatus
 
+from adam.chrome.cdp import TargetClosed
 from adam.handoff import KINDS, Handoff, HandoffError, live
 from adam.handoff.live import CLOSE_BUSY, CLOSE_ENDED, CLOSE_REPLACED
 
@@ -573,8 +574,8 @@ class BrowserLifecycleTest(BrowserCase):
         person = await self.arrive(self.handoff)
         await person.frame()
 
-        with self.assertRaises(TimeoutError):
-            await self.session.send("Page.crash", timeout=1)
+        with self.assertRaises(TargetClosed):
+            await self.session.send("Page.crash", timeout=4)
 
         finished = await asyncio.wait_for(self.desk.wait(self.handoff.id), 4)
         self.assertEqual((finished.status, finished.note), ("failed", "The browser page crashed."))

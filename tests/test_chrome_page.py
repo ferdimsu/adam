@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import inspect
 import json
 import shutil
@@ -14,10 +15,11 @@ import threading
 import time
 import unittest
 import zlib
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest import mock
 from urllib.parse import quote
 
 from fixture_site import FixtureSite
@@ -32,13 +34,14 @@ from adam.chrome.steps import Condition
 
 async def click_as_a_person(page: Page, selector: str) -> None:
     """Press an element with bare input events, as the handoff desk passes a person's on."""
-    x, y = await page.evaluate(
+    session = page.session
+    # Not with `evaluate`, which is an action of the agent's.
+    x, y = await page._evaluate(  # pyright: ignore[reportPrivateUsage]
         f"""(() => {{
           const box = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
           return [box.x + box.width / 2, box.y + box.height / 2];
         }})()"""
     )
-    session = page.session
     press = {"x": x, "y": y, "button": "left", "clickCount": 1}
     await session.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
     await session.send("Input.dispatchMouseEvent", {"type": "mousePressed", "buttons": 1, **press})
@@ -459,6 +462,48 @@ class WaitUntilTests(BrowserCase):
         self.assertEqual(await self.text("#title"), "Fixture site")
 
 
+class StillLoadingTests(BrowserCase):
+    """A page that never finishes loading does not hold up what is done in it."""
+
+    async def open_stuck(self) -> SlowSite:
+        slow = SlowSite()
+        slow.NEVER_SECONDS = 20.0
+        self.addCleanup(slow.close)
+        await self.page.goto(slow.url + "/stuck", wait_until="domcontentloaded")
+        return slow
+
+    async def test_input_does_not_wait_for_a_load_from_before_it(self) -> None:
+        await self.open_stuck()
+        started = time.monotonic()
+        await self.page.evaluate("document.body.append(document.createElement('input'))")
+        await self.page.type("input", "words")
+        await self.page.press("Tab")
+        self.assertLess(time.monotonic() - started, 5)
+
+    async def test_a_new_address_within_the_page_is_no_reason_to_wait(self) -> None:
+        await self.open_stuck()
+        await self.page.evaluate(
+            "document.body.insertAdjacentHTML('beforeend', '<a id=part href=\"#part\">Part</a>"
+            "<button id=push>Push</button>'); document.getElementById('push').onclick ="
+            " () => history.pushState(null, '', '/pushed')"
+        )
+        for selector, ending in (("#part", "#part"), ("#push", "/pushed")):
+            with self.subTest(selector=selector):
+                started = time.monotonic()
+                result = await self.page.click(selector)
+                self.assertTrue(result["url"].endswith(ending), result)
+                self.assertLess(time.monotonic() - started, 5)
+
+    async def test_a_page_the_input_leads_to_is_waited_for(self) -> None:
+        slow = await self.open_stuck()
+        await self.page.evaluate("document.getElementById('again').href = '/slow'")
+        result = await self.page.click("#again")
+        self.assertEqual((result["url"], result["title"]), (slow.url + "/slow", "Slow"))
+        # Its picture takes a while, and has come by the time the click is over.
+        state = await self.page.evaluate("document.readyState")
+        self.assertEqual(state, "complete")
+
+
 class ClosedTabTests(BrowserCase):
     """A tab that goes away ends what waits on it at once, as the page being gone."""
 
@@ -692,6 +737,82 @@ class TypeTests(BrowserCase):
         self.assertEqual(result["title"], "Fixture: Echo")
         self.assertEqual(await self.text("#method"), "GET")
         self.assertEqual(await self.text('tr[data-name="q"] .value'), "desk lamp")
+
+    async def test_a_field_that_goes_with_its_last_character_is_no_failure(self) -> None:
+        await self.page.goto(
+            data_page(
+                '<iframe id="box" srcdoc="<input id=code oninput=&quot;'
+                "if (this.value.length === 3) parent.done()&quot;>\"></iframe>"
+                "<p id=got>none</p><script>function done() {"
+                "document.getElementById('box').remove();"
+                "document.getElementById('got').textContent = 'taken'; }"
+                "addEventListener('keydown', (e) => {"
+                " if (e.key === 'Enter') document.getElementById('got').textContent = 'entered'; });"
+                "</script>"
+            )
+        )
+        result = await self.page.type("#box >> #code", "123", submit=True)
+        # Enter is not pressed into whatever is there now.
+        self.assertIn("Enter was not pressed", result["message"])
+        self.assertNotIn("value", result)
+        self.assertEqual(await self.text("#got"), "taken")
+
+    async def test_enter_is_not_pressed_into_the_page_a_form_led_to(self) -> None:
+        after = "<p id=got>none</p><script>addEventListener('keydown', () => {"
+        after += " document.getElementById('got').textContent = 'entered'; });</script>"
+        await self.page.goto(
+            data_page(
+                "<input id=code>"
+            )
+        )
+        typed = self.page._human.type  # pyright: ignore[reportPrivateUsage]
+
+        async def and_move_on(text: str) -> None:
+            await typed(text)
+            await self.page.session.send("Page.navigate", {"url": data_page(after)})
+
+        with mock.patch.object(self.page._human, "type", and_move_on):  # pyright: ignore[reportPrivateUsage]
+            result = await self.page.type("#code", "12", submit=True)
+        self.assertIn("Enter was not pressed", result["message"])
+        self.assertEqual(await self.text("#got"), "none")
+
+    async def test_enter_needs_the_page_typed_into_whatever_else_is_known(self) -> None:
+        page = self.page
+        await page.goto(data_page("<input id=code>"))
+        watch, count = page._watch, page._input_count  # pyright: ignore[reportPrivateUsage]
+
+        async def nothing_watched(**options: Any) -> Any:
+            return dataclasses.replace(await watch(**options), marks=[])
+
+        async def and_gone(mark: Any) -> int | None:
+            # The answer is that of the old page, and the next one is there by now.
+            found = await count(mark)
+            await page.session.send("Page.navigate", {"url": data_page("<p id=got>new</p>")})
+            async with asyncio.timeout(5):
+                while page._shown == shown:  # pyright: ignore[reportPrivateUsage]
+                    await asyncio.sleep(0.01)
+            return found
+
+        shown = page._shown  # pyright: ignore[reportPrivateUsage]
+        with (
+            mock.patch.object(page, "_watch", nothing_watched),
+            mock.patch.object(page, "_input_count", and_gone),
+        ):
+            result = await page.type("#code", "12", submit=True, echo=False)
+        self.assertIn("Enter was not pressed", result["message"])
+
+    async def test_a_value_nobody_asked_for_is_not_read(self) -> None:
+        await self.open("form.html")
+        self.sent.clear()
+        result = await self.page.type("#name", "Ada", echo=False)
+        self.assertEqual(result, {"selector": "#name"})
+        reads = [
+            params["expression"]
+            for method, params in self.sent
+            if method == "Runtime.evaluate" and "__adam.focus(" in params.get("expression", "")
+        ]
+        # The one that made sure of the focus before the text.
+        self.assertEqual(len(reads), 1, reads)
 
     async def test_something_that_takes_no_text_is_refused(self) -> None:
         await self.open("form.html")
@@ -1793,6 +1914,36 @@ class ReadTests(BrowserCase):
         await self.page.goto(data_page(RICH_PAGE))
         self.assertEqual((await self.page.read())["content"], RICH_MARKDOWN)
 
+    async def test_everything_a_list_shows_is_read(self) -> None:
+        await self.page.goto(
+            data_page(
+                "<ul id=beside><li>Fruit</li><ul><li>Apple</li><li>Pear</li></ul><li>Bread</li></ul>"
+                "<ol id=wrapped start=3><div><li>Three</li></div>"
+                "<li style='display:contents'>Four</li>loose words"
+                "<div style='display:none'><li>Hidden</li></div>"
+                "<li style='display:none'>Hidden</li>"
+                "<b>bold<li style='display:none'>Hidden</li></b>"
+                "<div><div><li>Five<ol start=7><li>Seven</li></ol></li></div></div></ol>"
+                "<div id=shadowed><li>Fifth</li><li>Sixth</li></div>"
+                "<ul id=slotted><x-items><li>One</li><li>Two</li></x-items></ul>"
+                "<script>customElements.define('x-items', class extends HTMLElement {"
+                " constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML ="
+                " '<b>Items</b><slot></slot>'; } });"
+                "const host = document.getElementById('shadowed'); host.attachShadow("
+                "{ mode: 'open' }).innerHTML = '<ol start=5><div><slot></slot></div></ol>';"
+                "</script>"
+            )
+        )
+        expected = {
+            "#beside": "- Fruit\n  - Apple\n  - Pear\n- Bread",
+            "#wrapped": "3. Three\n4. Four\n   loose words**bold**\n5. Five\n   7. Seven",
+            "#slotted": "**Items**\n- One\n- Two",
+            "#shadowed": "5. Fifth\n6. Sixth",
+        }
+        for selector, content in expected.items():
+            with self.subTest(selector=selector):
+                self.assertEqual((await self.page.read(selector=selector))["content"], content)
+
     async def test_long_content_is_cut(self) -> None:
         await self.open("article.html")
         result = await self.page.read(max_chars=40)
@@ -1993,6 +2144,18 @@ class SnapshotTests(BrowserCase):
         )
         self.assertEqual(by_selector["#plan-free"]["checked"], True)
         self.assertEqual(by_selector["#submit"]["label"], "Send")
+
+    async def test_a_password_is_left_out_however_its_type_is_written(self) -> None:
+        await self.page.goto(
+            data_page(
+                "<input id=a type=Password value=hush-1><input id=b type=PASSWORD value=hush-2>"
+                "<input id=c value=hush-3><input id=d value=shown>"
+                "<script>document.getElementById('c').type = 'password';</script>"
+            )
+        )
+        snapshot = await self.page.snapshot()
+        self.assertNotIn("hush", json.dumps(snapshot["elements"]))
+        self.assertEqual(snapshot["elements"][3]["value"], "shown")
 
     async def test_its_selectors_can_be_acted_on(self) -> None:
         await self.open("form.html")
@@ -2463,6 +2626,226 @@ class TabsOfOthersTests(BrowserCase):
         await self.page.evaluate(f"void window.open({json.dumps(self.url('list.html'))})")
         self.assertEqual({target["targetId"] for target in await self.page_targets()}, before)
         self.assertNotIn("new_tab", await self.page.read())
+
+    async def opens_later(self, milliseconds: int) -> None:
+        await self.page.evaluate(
+            "document.getElementById('change').addEventListener('click', () => setTimeout("
+            f"() => window.open({json.dumps(self.url('list.html'))}), {milliseconds}))"
+        )
+
+    async def until_there_are(self, tabs: int) -> None:
+        async with asyncio.timeout(5):
+            while len(await self.page_targets()) != tabs:
+                await asyncio.sleep(0.02)
+
+    async def test_a_window_that_opens_a_moment_after_the_action_is_still_its_doing(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(400)
+        self.assertNotIn("new_tab", await self.page.click("#change"))
+        await self.until_there_are(2)
+        result = await self.page.snapshot()
+        self.assertEqual(result["new_tab"]["url"], self.url("list.html"))
+        await self.until_there_are(1)
+        self.assertNotIn("new_tab", await self.page.snapshot())
+
+    async def test_looking_at_the_page_meanwhile_does_not_change_whose_doing_it_is(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(400)
+        await self.page.click("#change")
+        self.assertNotIn("new_tab", await self.page.snapshot())
+        self.assertEqual(len(await self.page_targets()), 1)
+        await self.until_there_are(2)
+        self.assertIn("new_tab", await self.page.snapshot())
+        await self.until_there_are(1)
+
+    async def test_whatever_is_done_next_deals_with_a_late_window(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        for name, look in (
+            ("screenshot", lambda: self.page.screenshot()),
+            ("extract", lambda: self.page.extract("h1", {"title": "text"})),
+            ("keep", lambda: self.page.held("h1")),
+        ):
+            with self.subTest(step=name):
+                await self.page.click("#change")
+                await self.until_there_are(2)
+                await look()
+                self.assertEqual(self.page.take_new_tabs()["new_tab"]["url"], self.url("list.html"))
+                await self.until_there_are(1)
+
+    async def test_a_late_window_is_left_alone_where_somebody_opened_one_too(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        await self.page.click("#change")
+        await self.until_there_are(2)
+        # Long after the click, somebody presses a link.
+        self.page._late_until = 0.0  # pyright: ignore[reportPrivateUsage]
+        await click_as_a_person(self.page, "#link-new-tab")
+        await self.until_there_are(3)
+        self.assertNotIn("new_tab", await self.page.snapshot())
+        self.assertEqual(len(await self.page_targets()), 3)
+
+    async def test_a_window_somebody_opens_while_it_is_looked_for_stays_too(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        await self.page.click("#change")
+        await self.until_there_are(2)
+        listed = self.page._tabs  # pyright: ignore[reportPrivateUsage]
+
+        async def and_one_more() -> list[dict[str, Any]]:
+            self.page._late_until = 0.0  # pyright: ignore[reportPrivateUsage]
+            with mock.patch.object(self.page, "_tabs", listed):
+                await click_as_a_person(self.page, "#link-new-tab")
+                await self.until_there_are(3)
+            return await listed()
+
+        with mock.patch.object(self.page, "_tabs", and_one_more):
+            await self.page.take_up_late_tabs()
+        self.assertEqual(self.page.take_new_tabs(), {})
+        self.assertEqual(len(await self.page_targets()), 3)
+
+    async def test_what_a_person_sets_off_is_theirs_after_they_gave_the_page_back(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(400)
+        await self.page.click("#title")
+        # Within the seconds in which a window would still be the click's doing.
+        self.page.close_new_tabs = False
+        await click_as_a_person(self.page, "#change")
+        self.page.close_new_tabs = True
+        await self.until_there_are(2)
+        self.assertNotIn("new_tab", await self.page.snapshot())
+        self.assertEqual(len(await self.page_targets()), 2)
+
+    async def test_a_click_opens_no_windows_in_the_page_that_comes_after_it(self) -> None:
+        await self.open("index.html")
+        await self.page.click("#change")
+        late = self.page._late_until  # pyright: ignore[reportPrivateUsage]
+        self.assertGreater(late, time.monotonic())
+        # Not with `goto`: the page can go elsewhere by itself, too.
+        arrived = self.page.session.expect("Page.frameStoppedLoading", timeout=10)
+        await self.page.session.send("Page.navigate", {"url": self.url("index.html?again")})
+        await arrived
+        await self.person_opens_a_tab()
+        self.assertNotIn("new_tab", await self.page.snapshot())
+        self.assertEqual(len(await self.page_targets()), 2)
+
+    async def test_a_window_opened_long_after_the_action_is_not_its_doing(self) -> None:
+        await self.open("index.html")
+        with mock.patch("adam.chrome.page._LATE_TAB_SECONDS", 0.0):
+            await self.page.click("#change")
+        await self.person_opens_a_tab()
+        self.assertNotIn("new_tab", await self.page.snapshot())
+        self.assertEqual(len(await self.page_targets()), 2)
+
+    async def test_a_window_is_reported_closed_once_it_is(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        await self.page.click("#change")
+        await self.until_there_are(2)
+        closing = asyncio.Event()
+
+        async def never(_: str) -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(self.page, "_close_target", never):
+            call = asyncio.ensure_future(self.page.snapshot())
+            try:
+                async with asyncio.timeout(10):
+                    await closing.wait()
+            finally:
+                call.cancel()
+                await asyncio.wait({call})
+        self.assertEqual(self.page.take_new_tabs(), {})
+        self.assertIs((await self.page.snapshot())["new_tab"]["closed"], True)
+        await self.until_there_are(1)
+
+    async def test_two_calls_at_once_take_a_late_window_up_once(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        await self.page.click("#change")
+        await self.until_there_are(2)
+        adopted: list[str] = []
+
+        async def slowly(target_id: str) -> str:
+            adopted.append(target_id)
+            await asyncio.sleep(0.2)
+            return "popup"
+
+        self.addCleanup(setattr, self.page, "adopt", None)
+        self.page.adopt = slowly
+        await asyncio.gather(self.page.take_up_late_tabs(), self.page.take_up_late_tabs())
+        self.assertEqual(len(adopted), 1)
+        self.assertEqual(self.page.take_new_tabs()["new_tab"]["tab"], "popup")
+
+    async def test_an_action_waits_for_a_late_window_to_be_taken_up(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(300)
+        await self.page.click("#change")
+        adopted, begun = list[str](), asyncio.Event()
+
+        async def slowly(target_id: str) -> str:
+            adopted.append(target_id)
+            begun.set()
+            await asyncio.sleep(0.3)
+            return "popup"
+
+        self.addCleanup(setattr, self.page, "adopt", None)
+        self.page.adopt = slowly
+        first: list[asyncio.Task[Any]] = []
+
+        @contextlib.asynccontextmanager
+        async def late_turn() -> AsyncGenerator[None]:
+            # Between looking for late windows and acting, one opens and another call finds it.
+            await self.until_there_are(2)
+            first.append(asyncio.create_task(self.page.take_up_late_tabs()))
+            async with asyncio.timeout(10):
+                await begun.wait()
+            yield
+
+        with mock.patch.object(self.page, "turn", late_turn):
+            await self.page.evaluate("void 0")
+        await first[0]
+        self.assertEqual(len(adopted), 1)
+
+    async def test_a_window_a_choice_opens_late_is_its_doing(self) -> None:
+        await self.open("form.html")
+        await self.page.evaluate(
+            "document.getElementById('country').addEventListener('change', () => setTimeout("
+            f"() => window.open({json.dumps(self.url('list.html'))}), 300))"
+        )
+        await self.page.select("#country", "fr")
+        await self.until_there_are(2)
+        self.assertIn("new_tab", await self.page.snapshot())
+        await self.until_there_are(1)
+
+    async def test_a_late_window_is_not_lost_with_a_call_that_is_cancelled(self) -> None:
+        await self.open("index.html")
+        await self.opens_later(100)
+        await self.page.click("#change")
+        await self.until_there_are(2)
+        adopting = asyncio.Event()
+
+        async def never(_: str) -> str:
+            adopting.set()
+            await asyncio.Event().wait()
+            return "popup"
+
+        async def at_once(_: str) -> str:
+            return "popup"
+
+        self.addCleanup(setattr, self.page, "adopt", None)
+        self.page.adopt = never
+        call = asyncio.ensure_future(self.page.snapshot())
+        try:
+            async with asyncio.timeout(10):
+                await adopting.wait()
+        finally:
+            call.cancel()
+            await asyncio.wait({call})
+        self.page.adopt = at_once
+        self.assertEqual((await self.page.snapshot())["new_tab"]["tab"], "popup")
+        self.assertNotIn("new_tab", await self.page.snapshot())
 
     async def test_no_tab_is_closed_while_closing_is_switched_off(self) -> None:
         await self.open("index.html")

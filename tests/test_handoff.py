@@ -31,7 +31,7 @@ from adam.chrome.browser import page_for
 from adam.chrome.cdp import CDPError, Session
 from adam.handoff import live
 from adam.handoff.lists import press_in_list
-from adam.handoff.uploads import UPLOAD_KEEP_SECONDS, UPLOAD_LIMIT_BYTES
+from adam.handoff.uploads import UPLOAD_KEEP_SECONDS, UPLOAD_LIMIT_BYTES, UPLOAD_LIMIT_FILES
 
 ADD_FILE_INPUT = """(() => {
   const input = document.createElement('input');
@@ -117,9 +117,20 @@ class LiveCase(BrowserCase):
         return "Page.screencastFrame" not in seen
 
     async def upload(
-        self, name: str, content: bytes | list[bytes], *, more: bool = False
+        self,
+        name: str,
+        content: bytes | list[bytes],
+        *,
+        more: bool = False,
+        first: bool = True,
+        choice: str = "one",
+        chooser: str | None = None,
     ) -> Any:
-        url = f"{self.link}/upload?name={quote(name)}{'&more=1' if more else ''}"
+        """Send a file as the person's page does, for the chooser it last heard of or another."""
+        asked = [notice["id"] for notice in self.person.notices if notice["t"] == "file"]
+        named = chooser or (asked[-1] if asked else "none")
+        url = f"{self.link}/upload?name={quote(name)}&choice={named}.{choice}"
+        url += ("&first=1" if first else "") + ("&more=1" if more else "")
         return await request(url, method="POST", body=content)
 
 
@@ -476,12 +487,91 @@ class UploadTest(LiveCase):
         self.assertTrue(asked["multiple"])
 
         first = await self.upload("front.txt", b"front", more=True)
-        second = await self.upload("back.txt", b"back")
+        second = await self.upload("back.txt", b"back", first=False)
 
         self.assertEqual((first.json, second.json), ({"attached": 0}, {"attached": 2}))
         attached = await evaluate(self.session, ATTACHED)
         self.assertEqual(attached["names"], ["front.txt", "back.txt"])
         self.assertEqual(attached["texts"], ["front", "back"])
+
+    async def test_files_chosen_again_after_a_failure_are_not_attached_twice(self) -> None:
+        person = await self.arrive(self.handoff)
+        await self.open_chooser(person, multiple=True)
+        # As many as fit, and then the last one never makes it.
+        for number in range(UPLOAD_LIMIT_FILES):
+            sent = await self.upload(f"{number}.txt", b"old", more=True, first=number == 0)
+            self.assertEqual(sent.status, 200)
+        self.assertEqual((await self.upload("ten.txt", b"old", first=False)).status, 413)
+
+        await self.upload("front.txt", b"front", more=True, choice="two")
+        # What still arrives of the first choice does not get in between.
+        late = await self.upload("late.txt", b"old", more=True, first=False)
+        self.assertEqual(late.status, 409)
+        reply = await self.upload("back.txt", b"back", first=False, choice="two")
+
+        self.assertEqual(reply.json, {"attached": 2})
+        attached = await evaluate(self.session, ATTACHED)
+        self.assertEqual(attached["names"], ["front.txt", "back.txt"])
+        self.assertNotIn("0.txt", self.uploaded_files())
+
+    async def test_a_file_chosen_for_one_field_does_not_reach_another(self) -> None:
+        person = await self.arrive(self.handoff)
+        await self.open_chooser(person, multiple=True)
+        asked = (await person.notice("file"))["id"]
+        await self.upload("front.txt", b"front", more=True)
+        # The page asks again before the rest has arrived.
+        await self.ask_again(person)
+
+        for first in (False, True):
+            late = await self.upload("back.txt", b"back", first=first, chooser=asked)
+            self.assertEqual(late.status, 409)
+            self.assertEqual(self.uploaded_files(), ["front.txt"])
+        self.assertEqual((await evaluate(self.session, ATTACHED))["names"], [])
+        self.assertEqual((await self.upload("both.txt", b"both", choice="two")).status, 200)
+        self.assertEqual((await evaluate(self.session, ATTACHED))["names"], ["both.txt"])
+
+    async def ask_again(self, person: Person) -> None:
+        """Press the file field once more, and wait until the person is asked again."""
+        await person.click(*await centre(self.session, "#document"))
+        await eventually(
+            lambda: len([notice for notice in person.notices if notice["t"] == "file"]) == 2
+        )
+
+    async def test_a_field_the_page_asks_for_as_the_file_goes_in_keeps_its_prompt(self) -> None:
+        person = await self.arrive(self.handoff)
+        await self.open_chooser(person)
+        start = live.DocumentWatch.start
+
+        async def and_ask_again(*arguments: Any) -> Any:
+            await self.ask_again(person)
+            return await start(*arguments)
+
+        with mock.patch.object(live.DocumentWatch, "start", and_ask_again):
+            self.assertEqual((await self.upload("old.txt", b"old")).status, 409)
+        self.assertEqual((await evaluate(self.session, ATTACHED))["names"], [])
+        self.assertNotIn("file_done", [notice["t"] for notice in person.notices])
+        self.assertEqual((await self.upload("new.txt", b"new")).json, {"attached": 1})
+
+    async def test_a_new_choice_is_not_ended_by_the_one_before_it(self) -> None:
+        person = await self.arrive(self.handoff)
+        await self.open_chooser(person, multiple=True)
+        send, chosen_again = Session.send, False
+
+        async def and_choose_again(session: Session, method: str, *rest: Any, **more: Any) -> Any:
+            nonlocal chosen_again
+            answer = await send(session, method, *rest, **more)
+            if method == "DOM.setFileInputFiles" and not chosen_again:
+                chosen_again = True
+                await self.upload("new.txt", b"new", more=True, choice="two")
+            return answer
+
+        with mock.patch.object(Session, "send", and_choose_again):
+            self.assertEqual((await self.upload("old.txt", b"old")).status, 200)
+        self.assertNotIn("file_done", [notice["t"] for notice in person.notices])
+        reply = await self.upload("rest.txt", b"rest", first=False, choice="two")
+        self.assertEqual(reply.json, {"attached": 2})
+        names = (await evaluate(self.session, ATTACHED))["names"]
+        self.assertEqual(names[-2:], ["new.txt", "rest.txt"])
 
     async def test_a_file_over_the_limit_is_refused_and_not_kept(self) -> None:
         person = await self.arrive(self.handoff)
@@ -500,19 +590,19 @@ class UploadTest(LiveCase):
 
     async def test_a_file_announced_as_too_large_is_refused_before_it_is_sent(self) -> None:
         person = await self.arrive(self.handoff)
-        await self.open_chooser(person)
+        query = f"choice={(await self.open_chooser(person))['id']}.one&first=1"
 
-        status = await asyncio.to_thread(self.announce_upload, UPLOAD_LIMIT_BYTES + 1)
+        status = await asyncio.to_thread(self.announce_upload, UPLOAD_LIMIT_BYTES + 1, query)
 
         self.assertEqual(status, 413)
         self.assertEqual(self.uploaded_files(), [])
 
-    def announce_upload(self, size: int) -> int:
+    def announce_upload(self, size: int, query: str) -> int:
         """Send only the headers of an upload of `size` bytes; the status that comes back."""
         address = urlsplit(self.link)
         connection = http.client.HTTPConnection(address.netloc, timeout=5)
         try:
-            connection.putrequest("POST", f"{address.path}/upload?name=huge.bin")
+            connection.putrequest("POST", f"{address.path}/upload?name=huge.bin&{query}")
             connection.putheader("Content-Length", str(size))
             connection.endheaders()
             return connection.getresponse().status

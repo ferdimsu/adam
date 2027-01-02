@@ -371,6 +371,7 @@ class HandoffCase(unittest.IsolatedAsyncioTestCase):
     async def arrive(self, handoff: Handoff, **options: Any) -> Person:
         person = await Person.arrive(self.served, handoff, **options)
         self.addAsyncCleanup(person.leave)
+        self.person = person
         return person
 
 

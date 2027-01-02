@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from pathlib import Path
 from typing import Any
 
 from fixture_site import FixtureSite
@@ -408,6 +409,81 @@ class PhoneTest(PageCase):
         )
         self.assertEqual(attached, ["id-card.txt", "front of my id card"])
         self.assertIn("File attached", await self.person.text("notice"))
+
+    async def test_too_many_files_are_refused_before_any_is_sent_and_can_be_chosen_again(
+        self,
+    ) -> None:
+        await evaluate(self.session, ADD_FILE_INPUT)
+        await evaluate(self.session, "document.getElementById('document').multiple = true")
+        await self.person.live()
+        documents = [self.temp / f"page-{number}.txt" for number in range(11)]
+        for document in documents:
+            document.write_text(document.name)
+        await self.person.press_at(await self.at("#document"))
+        await self.person.shown("file-prompt")
+
+        async def choose(files: list[Path]) -> None:
+            picker = await self.person.session.send(
+                "Runtime.evaluate", {"expression": "document.getElementById('file-input')"}
+            )
+            await self.person.session.send(
+                "DOM.setFileInputFiles",
+                {"files": [str(file) for file in files], "objectId": picker["result"]["objectId"]},
+            )
+
+        await choose(documents)
+        await self.says("file-status", "at most 10 files")
+        # The last of three does not get through; chosen again, the same three arrive once.
+        await evaluate(
+            self.person.session,
+            "const real = window.fetch; let sent = 0; window.fetch = (...given) => {"
+            " if (++sent === 3) { window.fetch = real; return Promise.reject(new Error()); }"
+            " return real(...given); }; undefined",
+        )
+        await choose(documents[:3])
+        await self.says("file-status", "Check your connection")
+        await choose(documents[:3])
+        await self.person.hidden("file-prompt")
+        names = await evaluate(
+            self.session,
+            "Array.from(document.getElementById('document').files, (file) => file.name)",
+        )
+        self.assertEqual(names, ["page-0.txt", "page-1.txt", "page-2.txt"])
+
+    async def test_a_file_picked_for_one_field_is_not_sent_for_the_next(self) -> None:
+        await evaluate(self.session, ADD_FILE_INPUT)
+        await self.person.live()
+        document = self.temp / "private.txt"
+        document.write_text("private")
+        await self.person.press_at(await self.at("#document"))
+        await self.person.shown("file-prompt")
+        # The device's picker is open for this field as the page asks for another file.
+        first = await self.person.session.send(
+            "Runtime.evaluate", {"expression": "document.getElementById('file-input')"}
+        )
+        await evaluate(
+            self.person.session, "window.first = document.getElementById('file-input'); undefined"
+        )
+        await self.person.press_at(await self.at("#document"))
+        async with asyncio.timeout(10):
+            while await evaluate(
+                self.person.session, "document.getElementById('file-input') === first"
+            ):
+                await asyncio.sleep(0.02)
+        await self.person.session.send(
+            "DOM.setFileInputFiles",
+            {"files": [str(document)], "objectId": first["result"]["objectId"]},
+        )
+        await asyncio.sleep(0.5)
+        attached = "document.getElementById('document').files.length"
+        self.assertEqual(await evaluate(self.session, attached), 0)
+        self.assertEqual(await self.person.text("file-status"), "")
+
+    async def says(self, element: str, words: str) -> None:
+        """Wait until an element of the person's page says this."""
+        async with asyncio.timeout(10):
+            while words not in await self.person.text(element):
+                await asyncio.sleep(0.02)
 
     async def test_a_dialog_of_the_remote_page_is_answered_on_the_persons_screen(self) -> None:
         await goto(self.session, self.site.page("dialogs.html"))

@@ -12,9 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest import mock
 
 from test_chrome_frames import PAGES, FrameCase, once
 
+from adam.chrome.page import _Doc  # pyright: ignore[reportPrivateUsage]
 from adam.chrome.steps import Condition
 
 _LOG = (
@@ -312,6 +314,33 @@ class ClosedTests(ShadowCase):
         await self.page.wait(selector="#arrived", timeout_ms=5_000)
         await self.page.click("#arrived")
         self.assertEqual(await self.log(entries=1), [{"arrived": True}])
+
+    async def test_trees_with_the_same_number_in_two_processes_are_told_apart(self) -> None:
+        handed: list[str] = []
+
+        class Numbered:
+            """The session of a frame whose process numbers its worlds and trees from one."""
+
+            def __init__(self, session_id: str) -> None:
+                self.session_id = session_id
+
+            async def send(self, method: str, *_: Any, **__: Any) -> dict[str, Any]:
+                if method == "DOM.describeNode":
+                    closed = {"shadowRootType": "closed", "backendNodeId": 5}
+                    return {"node": {"shadowRoots": [closed]}}
+                if method == "DOM.resolveNode":
+                    handed.append(self.session_id)
+                return {"result": {"objectId": "1"}, "object": {"objectId": "2"}}
+
+        async def first_world(_: Any) -> int:
+            return 1
+
+        await self.parts()
+        with mock.patch.object(self.page, "_context", first_world):
+            for name in ("one", "two", "one"):
+                doc = _Doc(Numbered(name), "frame")  # type: ignore[arg-type]
+                await self.page._open_closed(doc)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(handed, ["one", "two"])
 
     async def test_the_document_is_not_searched_before_every_action(self) -> None:
         await self.parts()
